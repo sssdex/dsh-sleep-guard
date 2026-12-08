@@ -15,6 +15,18 @@
 
 审查基线用 `git diff fe9c16e..HEAD` 即可复现。
 
+## 发布
+
+| 项 | 值 |
+| --- | --- |
+| fork | https://github.com/sssdex/dsh-sleep-guard |
+| 分支 | `fix/wait-policy-p0p1` |
+| 补丁提交 | `7ca7e31`、`6f4b995`、`2e7b4e2` |
+| 审查记录提交 | 本文件所在提交（分支头） |
+| upstream remote | https://github.com/guagua159/dsh-sleep-guard |
+
+未向上游开 PR（按约定，用户明确要求时才开）。
+
 ## 审查协议
 
 实现者不自审。改动完成、测试全绿后，用独立 `general-purpose` 子代理审查两轮以上（同一
