@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "前台阻塞拦截",
+    "description": "拒绝会把整个回合卡住的调用——前台等待、轮询循环、重复轮询、超长阻塞等待和交互式命令——并提示改用 run_in_background 配 job_output。"
+  }
+}

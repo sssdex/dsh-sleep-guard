@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Sleep guard",
+    "description": "Refuses calls that would hold the whole turn — foreground waits, polling loops, repeated checks, long blocking waits and interactive commands — and points the agent at run_in_background with job_output instead."
+  }
+}

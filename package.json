@@ -1,0 +1,57 @@
+{
+  "name": "dsh-sleep-guard",
+  "version": "1.12.0",
+  "description": "Refuses calls that would hold the whole turn — foreground waits, polling loops, repeated checks, long blocking waits and interactive commands — and states the rule up front so it rarely has to.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE",
+    "test"
+  ],
+  "keywords": [
+    "dsh-plugin",
+    "dsh",
+    "deepseek-harness",
+    "guard",
+    "sleep",
+    "timeout",
+    "background-jobs"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/guagua159/dsh-sleep-guard.git"
+  },
+  "homepage": "https://github.com/guagua159/dsh-sleep-guard#readme",
+  "bugs": {
+    "url": "https://github.com/guagua159/dsh-sleep-guard/issues"
+  },
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.1-rc.2 <0.4.0-0"
+  },
+  "scripts": {
+    "test": "node test/test.mjs"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
