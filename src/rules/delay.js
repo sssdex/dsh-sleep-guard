@@ -454,8 +454,11 @@ const PS_LOOP_BUDGET = 64;
 /** How far past a loop head its `(` and `{` may sit, in characters. */
 const PS_HEADER_CHARS = 512;
 
-/** `1..N | ForEach-Object {` and its `%` alias. */
-const PS_PIPE_LOOP = /(\d+)\s*\.\.\s*(\d+)\s*\|\s*(?:ForEach-Object|%)/giu;
+/**
+ * `1..N | ForEach-Object {` and its `%` alias, with or without the array
+ * subexpression wrapper `@(1..N)`.
+ */
+const PS_PIPE_LOOP = /@?\(?\s*(\d+)\s*\.\.\s*(\d+)\s*\)?\s*\|\s*(?:ForEach-Object|%)/giu;
 
 /** `do {` — the condition of a `do { … } while (…)` follows the body. */
 const PS_DO_LOOP = /\bdo\s*\{/giu;
@@ -483,7 +486,8 @@ function braceBody(text, open, limit) {
  *
  * Only literals are read, the same rule the POSIX loop pass follows: a count held
  * in a variable is not evaluated, and one pass is assumed. `for` states its
- * bound as `-lt N` / `-le N`; `foreach` and a range pipeline state it as `1..N`.
+ * bound as `-lt N` / `-le N` when it counts up, or `-gt N` / `-ge N` when it
+ * counts down; `foreach` and a range pipeline state it as `1..N`.
  */
 function psIterations(kind, header) {
     if (kind === 'foreach') {
@@ -491,8 +495,16 @@ function psIterations(kind, header) {
         return range === null ? 1 : Math.max(Number(range[1]), Number(range[2]));
     }
     if (kind === 'for') {
-        const bound = /-l(?:t|e)\s+(\d+)/iu.exec(header);
-        if (bound !== null) return Number(bound[1]);
+        // The count is the distance between the counter's literal start and the
+        // literal bound: `for ($i = 0; $i -lt 40; …)` runs 40 passes, and
+        // `for ($i = 40; $i -gt 0; …)` runs 40 too. Reading only the bound made
+        // the descending form look like zero passes.
+        const start = /^\s*\$?[\w.]+\s*=\s*(\d+)/u.exec(header);
+        const from = start === null ? 0 : Number(start[1]);
+        const up = /-l([te])\s+(\d+)/iu.exec(header);
+        if (up !== null) return Math.max(1, Number(up[2]) - from + (up[1].toLowerCase() === 'e' ? 1 : 0));
+        const down = /-g([te])\s+(\d+)/iu.exec(header);
+        if (down !== null) return Math.max(1, from - Number(down[2]) + (down[1].toLowerCase() === 'e' ? 1 : 0));
         const range = /(\d+)\s*\.\.\s*(\d+)/u.exec(header);
         if (range !== null) return Math.max(Number(range[1]), Number(range[2]));
         return 1;
@@ -522,6 +534,33 @@ function startSleepTotal(text) {
 }
 
 /**
+ * A loop body with every `Start-Job { … }` script block blanked out.
+ *
+ * A `Start-Job` inside the loop is background work: `for (…) { Start-Job {
+ * Start-Sleep 8 } }` starts one detached sleeper per pass and returns, so the
+ * loop never holds the turn and must not be measured by the sleeps inside that
+ * block. Only the sleeps the loop itself waits on are counted; a `Start-Sleep`
+ * next to the `Start-Job` still is.
+ */
+function withoutDetached(text) {
+    const spans = [];
+    for (const match of text.matchAll(PS_BACKGROUND)) {
+        const brace = text.indexOf('{', match.index + match[0].length);
+        if (brace < 0) continue;
+        spans.push([match.index, braceBody(text, brace, LOOP_BODY_CHARS).end]);
+    }
+    if (spans.length === 0) return text;
+    let out = '';
+    let last = 0;
+    for (const [start, end] of spans) {
+        if (start < last) continue;
+        out += text.slice(last, start) + ' ';
+        last = Math.min(text.length, end + 1);
+    }
+    return out + text.slice(last);
+}
+
+/**
  * The reason a PowerShell loop holds the turn for at least `minSeconds`, if any.
  *
  * The POSIX pass only reads `for … do … done`, so the brace form agents actually
@@ -535,7 +574,9 @@ function startSleepTotal(text) {
  *
  * A loop inside `Start-Job { … }` runs detached, so it does not hold the turn
  * and is skipped — otherwise the ordinary "start a poller and end the turn"
- * shape would be refused.
+ * shape would be refused. The reverse is detached too: a `Start-Job` inside the
+ * loop body starts a job and returns, so the sleeps inside that block belong to
+ * the job and are dropped before the sum.
  *
  * Scanning is bounded: at most {@link PS_LOOP_BUDGET} heads, each header and
  * body cut at a fixed width, and every body read by a single forward pass.
@@ -560,7 +601,7 @@ function powerShellLoopReason(text, minSeconds) {
         if (psUnbounded(kind, header) || (trailing !== undefined && psUnbounded('while', trailing))) {
             return verdict(KINDS.LOOP, 'a PowerShell loop with no exit path that never returns');
         }
-        const perPass = startSleepTotal(body);
+        const perPass = startSleepTotal(withoutDetached(body));
         if (perPass === null) return null;
         const iterations = passes ?? psIterations(kind, header);
         const total = perPass * iterations;

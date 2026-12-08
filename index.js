@@ -297,42 +297,112 @@ const MAX_NEST_CHARS = 65536;
  * against. Only known interpreters are followed, so `echo "sleep 300"` is still
  * an echo of nine characters.
  *
- * The word has to start at a separator, whitespace or a path separator; that is
- * what keeps `push.sh` from reading as `sh`.
+ * The argument is taken from the rest of the line only after a word passes the
+ * comment/quote checks, and only up to {@link MAX_ARG_CHARS}: capturing the rest
+ * of the line inside the match itself copied it once per candidate word, which
+ * turned a 64 KiB line with thousands of candidates into a quadratic scan.
  */
-const INTERPRETER_CALL = /\b(pwsh|powershell|cmd|bash|sh|node|python3?|py)(?:\.exe)?\s+([^\n]*)/giu;
+const INTERPRETER_CALL = /\b(pwsh|powershell|cmd|bash|sh|node|python3?|py)(?:\.(?:exe|cmd|bat|ps1))?["']?(?=\s)/giu;
+
+/** Longest argument text read from one interpreter call. */
+const MAX_ARG_CHARS = 8192;
 
 /** The character that may precede an interpreter word. */
 const INTERPRETER_LEAD = /[\s;&|()"'`\\/]/u;
 
 /**
- * Character ranges the command passes through as a quoted string.
+ * Quoted passages and comments of a raw command, found in one pass.
  *
- * An interpreter is followed only when its own word is outside a quote: a commit
- * message that quotes `bash -c 'sleep 300'` is text, not a call. A quote opens
- * only when a matching one follows, the same rule `stripQuoted` uses.
+ * The interpreter pass reads the raw command — quotes and all — because the text
+ * it wants is exactly the text `prepare()` removes. That means it also has to
+ * know where a quote opens and where a comment starts, the same way `stripQuoted`
+ * and `dropComments` do: a quote opens only when a matching one follows, and `#`
+ * opens a comment only at the start of a word. Otherwise `# bash -c "sleep 300"`
+ * or `echo hi # pwsh -Command "Start-Sleep 300"` would be read as a real call,
+ * and the commit message `git commit -m "bash -c 'sleep 300'"` as one too.
  *
  * @param {string} command
- * @returns {[number, number][]} start and end index of each quoted passage.
+ * @returns {{ quoted: [number, number][], comments: [number, number][] }} start
+ *   and end index of each quoted passage and each comment, in order.
  */
-function quotedRanges(command) {
-    const ranges = [];
+function scanStructure(command) {
+    const quoted = [];
+    const comments = [];
     let i = 0;
     while (i < command.length) {
         const char = command[i];
-        if (char !== '"' && char !== "'") {
-            i += 1;
+        if (char === '"' || char === "'") {
+            const closing = command.indexOf(char, i + 1);
+            if (closing < 0) {
+                i += 1;
+                continue;
+            }
+            quoted.push([i, closing]);
+            i = closing + 1;
             continue;
         }
-        const closing = command.indexOf(char, i + 1);
-        if (closing < 0) {
-            i += 1;
+        if (char === '<' && command[i + 1] === '#') {
+            const end = command.indexOf('#>', i + 2);
+            if (end < 0) {
+                i += 1;
+                continue;
+            }
+            comments.push([i, end + 1]);
+            i = end + 2;
             continue;
         }
-        ranges.push([i, closing]);
-        i = closing + 1;
+        // `#` opens a comment only at the start of a word; `a#b` stays literal.
+        if (char === '#' && (i === 0 || /[\s;&|({]/u.test(command[i - 1]))) {
+            const eol = command.indexOf('\n', i);
+            const end = eol < 0 ? command.length - 1 : eol - 1;
+            comments.push([i, end]);
+            i = end + 1;
+            continue;
+        }
+        i += 1;
     }
-    return ranges;
+    return { quoted, comments };
+}
+
+/**
+ * A lookup over ordered ranges that assumes its caller scans forward.
+ *
+ * The interpreter scan only moves right, so a cursor is enough; testing every
+ * range per match was quadratic, and a 420 KB command took 2.5 s on the
+ * synchronous pre-execute path.
+ *
+ * @param {[number, number][]} ranges
+ * @returns {(index: number) => [number, number] | null} the range containing the
+ *   index, or null.
+ */
+function rangeCursor(ranges) {
+    let cursor = 0;
+    return (index) => {
+        while (cursor < ranges.length && ranges[cursor][1] < index) cursor += 1;
+        const range = ranges[cursor];
+        return range !== undefined && index > range[0] && index <= range[1] ? range : null;
+    };
+}
+
+/**
+ * Whether a quoted passage is just the path of an interpreter.
+ *
+ * Windows needs the quotes when the path has a space in it —
+ * `"C:\Program Files\PowerShell\7\pwsh.exe" -Command …` — so a quoted passage
+ * that is a whole word ending in an executable suffix is still read as the
+ * interpreter it names. Any other quoted passage is text: a commit message that
+ * quotes `bash -c 'sleep 300'` is not a call.
+ *
+ * @param {string} command - the raw command.
+ * @param {[number, number]} range - the quoted passage.
+ * @returns {boolean}
+ */
+function isExecutablePath(command, [start, end]) {
+    const before = start === 0 ? '' : command[start - 1];
+    if (before !== '' && !/[\s;&|(]/u.test(before)) return false;
+    const after = end + 1 >= command.length ? '' : command[end + 1];
+    if (after !== '' && !/[\s;&|)]/u.test(after)) return false;
+    return /(?:^|[\\/])[^\\/'"`\n]+\.(?:exe|cmd|bat|ps1)$/iu.test(command.slice(start + 1, end));
 }
 
 /**
@@ -379,21 +449,36 @@ function interpreterArgument(text, mode) {
 /**
  * Every command line an interpreter is asked to run inside `command`.
  *
+ * The command is cut at {@link MAX_SCAN_CHARS} first, the same bound every other
+ * rule reads under: the interpreter pass runs on the raw text, so without the
+ * cut a megabyte command would be scanned synchronously on `pre-execute`.
+ *
  * @param {string} command - the raw command.
  * @returns {{ inner: string, program: string | null }[]} the inner text, and the
  *   language when the interpreter runs a program rather than a command line.
  */
 function interpreterBodies(command) {
     if (typeof command !== 'string' || command === '') return [];
+    const scoped = command.length > MAX_SCAN_CHARS ? command.slice(0, MAX_SCAN_CHARS) : command;
+    const { quoted, comments } = scanStructure(scoped);
+    const quotedAt = rangeCursor(quoted);
+    const commentAt = rangeCursor(comments);
     const out = [];
-    const quoted = quotedRanges(command);
-    const inQuotes = (index) => quoted.some(([start, end]) => index > start && index <= end);
-    for (const match of command.matchAll(INTERPRETER_CALL)) {
-        if (inQuotes(match.index)) continue;
-        const lead = match.index === 0 ? '' : command[match.index - 1];
+    const pattern = new RegExp(INTERPRETER_CALL.source, INTERPRETER_CALL.flags);
+    let match;
+    while ((match = pattern.exec(scoped)) !== null) {
+        // Restart just past the interpreter word, so the rest of the line is
+        // still searched for another call; the argument text was captured whole.
+        pattern.lastIndex = match.index + match[1].length;
+        if (commentAt(match.index) !== null) continue;
+        const quote = quotedAt(match.index);
+        if (quote !== null && !isExecutablePath(scoped, quote)) continue;
+        const lead = match.index === 0 ? '' : scoped[match.index - 1];
         if (lead !== '' && !INTERPRETER_LEAD.test(lead)) continue;
         const name = match[1].toLowerCase();
-        const args = match[2] ?? '';
+        const from = match.index + match[0].length;
+        const lineEnd = scoped.indexOf('\n', from);
+        const args = scoped.slice(from, Math.min(lineEnd < 0 ? scoped.length : lineEnd, from + MAX_ARG_CHARS));
         if (name === 'pwsh' || name === 'powershell') {
             const flag = /(?:^|\s)-(?:command|c)(?=\s|$)/iu.exec(args);
             if (flag === null) continue;
@@ -481,7 +566,10 @@ function analyzeText(command, state) {
         if (state.blocking === null) state.blocking = blockingIn(text, state.minSeconds, state.platform);
     }
     if (state.depth >= MAX_NEST_DEPTH) return;
-    for (const { inner, program } of interpreterBodies(command)) {
+    // The interpreter pass reads the raw text, so it gets the same cut `prepare`
+    // applies; otherwise a megabyte command would be scanned in full here.
+    const raw = typeof command === 'string' && command.length > MAX_SCAN_CHARS ? command.slice(0, MAX_SCAN_CHARS) : command;
+    for (const { inner, program } of interpreterBodies(raw)) {
         if (state.budget <= 0) return;
         state.budget -= inner.length;
         if (state.blocking === null && program !== null) {

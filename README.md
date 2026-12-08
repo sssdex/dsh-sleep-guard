@@ -162,7 +162,7 @@ Two further bounds apply, both failing open. A command longer than 64 KiB is ana
 | --- | --- | --- |
 | P0-1 | PowerShell 的 `for(…) { Start-Sleep 8 }` 不乘算，327 秒的轮询被放行 | `src/rules/delay.js` 新增 `powerShellLoopReason`：读 `for` / `while` / `foreach` / `do…while` / `1..N \| ForEach-Object` 的花括号体，把 `Start-Sleep` 求和后乘迭代数；`while ($true)` / `for (;;)` 直接拒绝；`Start-Job { … }` 内的循环按后台放行 |
 | P1-4 | `-Timeout` / `WaitForExit(N)` / `ping -n N` 只看有没有值，不看值多大 | 数值与阈值比较：`Wait-Process -Timeout 600`、`WaitForExit(600000)`、`ping -n 600` 现在拒绝；`-Timeout 5` / `WaitForExit(5000)` / `ping -n 4` 仍放行。因此原测试里 `Wait-Process -Timeout 60`、`Wait-Process -Timeout:30`、`$proc.WaitForExit(30000)` 三例改为拒绝 |
-| P1-5 | 引号里的解释器命令完全隐身 | `index.js` 在 `prepare()` 之前抽取 `pwsh -Command` / `cmd /c` / `bash -c` / `node -e` / `python -c` 的内层文本并递归判定（深度 2、总长 64 KiB）；`node -e` 另读 `setTimeout(…, N)`，`python -c` 另读 `time.sleep(N)` 与 `while True:`；只跟随引号外的解释器调用，`git commit -m "bash -c 'sleep 300'"` 仍是文本 |
+| P1-5 | 引号里的解释器命令完全隐身 | `index.js` 在 `prepare()` 之前抽取 `pwsh -Command` / `cmd /c` / `bash -c` / `node -e` / `python -c` 的内层文本并递归判定（深度 2、总长 64 KiB）；`node -e` 另读 `setTimeout(…, N)`，`python -c` 另读 `time.sleep(N)` 与 `while True:`；只跟随引号外（或带引号的可执行文件路径）的解释器调用，注释里的调用不算，`git commit -m "bash -c 'sleep 300'"` 仍是文本；每层内层参数最多读 8 KiB，原文先截到 64 KiB |
 | P0-3 | `wait_agent` 的拒绝文案教模型去读 job、或用更小的 timeout 重试 | `wait_agent` 的拒绝改为「结束回合，子代理完成通知会开下一轮；不要用更小的 timeout 重试」，不再提 `job_output({ wait: false })` |
 
 `timeout /t 300`（Windows 暂停）与 `timeout 300 cmd`（POSIX 上限）也按秒数判定。

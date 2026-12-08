@@ -420,6 +420,21 @@ const DETECT = [
     ['interpreter', 'node script.mjs', 'ALLOW'],
     ['interpreter', 'git commit -m "bash -c \'sleep 300\'"', 'ALLOW'],
     ['interpreter', 'grep -c "sleep 300" notes.txt', 'ALLOW'],
+    // Every interpreter on the line is read, not just the first one.
+    ['interpreter', 'sh -c "true"; bash -c "sleep 300"', 'BLOCK'],
+    ['interpreter', 'node -e "console.log(1)"; node -e "setTimeout(()=>{},300000)"', 'BLOCK'],
+    ['interpreter', 'cmd /c "dir"; pwsh -Command "Start-Sleep 300"', 'BLOCK'],
+    // A quoted executable path still names the interpreter (Windows needs the
+    // quotes when the path has a space).
+    ['interpreter', '"C:\\Windows\\System32\\cmd.exe" /c timeout /t 300', 'BLOCK'],
+    ['interpreter', '& "C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "Start-Sleep 300"', 'BLOCK'],
+    ['interpreter', '"C:\\Windows\\System32\\cmd.exe" /c dir', 'ALLOW'],
+    // A comment is text, exactly as it is for every other rule.
+    ['interpreter', '# bash -c "sleep 300"', 'ALLOW'],
+    ['interpreter', 'echo hi # pwsh -Command "Start-Sleep 300"', 'ALLOW'],
+    ['interpreter', 'npm test # was: node -e "setTimeout(()=>{},300000)"', 'ALLOW'],
+    ['interpreter', 'ls # <# bash -c "sleep 300" #>', 'ALLOW'],
+    ['interpreter', 'echo "cmd /c nothing" # pwsh -Command "sleep 300"', 'ALLOW'],
 
     // --- an unpaired apostrophe must not swallow the rest of the line ---
     ['quoting', "echo it's && sleep 300", 'BLOCK'],
@@ -536,9 +551,18 @@ const DETECT = [
     ['psloop', 'foreach($x in @("a","b")){ Write-Host $x }', 'ALLOW'],
     ['psloop', 'do { Start-Sleep -Seconds 10 } while ($i -lt 3)', 'BLOCK'],
     ['psloop', 'do { Start-Sleep 30 } while ($true)', 'BLOCK'],
-    // A detached script block does not hold the turn.
+    // A detached script block does not hold the turn — in either direction.
     ['psloop', 'Start-Job { for($i=0;$i -lt 40;$i++){ Start-Sleep 8 } }', 'ALLOW'],
     ['psloop', 'Start-ThreadJob { while($true){ Start-Sleep 1 } }', 'ALLOW'],
+    ['psloop', 'for($i=0;$i -lt 3;$i++){ Start-Job -ScriptBlock { Start-Sleep -Seconds 8 } }', 'ALLOW'],
+    ['psloop', 'for($i=0;$i -lt 3;$i++){ Start-Job { Start-Sleep 8 }; Write-Host $i }', 'ALLOW'],
+    // A sleep the loop itself waits on is still counted next to a job.
+    ['psloop', 'for($i=0;$i -lt 3;$i++){ Start-Job { Start-Sleep 1 }; Start-Sleep -Seconds 10 }', 'BLOCK'],
+    // The array subexpression and the counting-down form are as common as the
+    // plain range and the counting-up one.
+    ['psloop', '@(1..60) | ForEach-Object { Start-Sleep -Seconds 10 }', 'BLOCK'],
+    ['psloop', '@(1..1) | ForEach-Object { Start-Sleep -Seconds 10 }', 'ALLOW'],
+    ['psloop', 'for($i=40;$i -gt 0;$i--){ Start-Sleep -Seconds 8 }', 'BLOCK'],
     // No `Start-Sleep` in the body: a loop over files still returns.
     ['psloop', 'foreach($f in Get-ChildItem *.txt){ Get-Content $f }', 'ALLOW'],
     // A quoted body is a string, not a loop (the quoted text is removed first).
