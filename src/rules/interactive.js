@@ -74,6 +74,30 @@ const INTERACTIVE_TOOLS = new Map([
         safe: (args) => manPagedToProgram(args),
         why: '`man` opens a pager',
     }],
+    ['read-host', { safe: () => false, why: '`Read-Host` waits for typed input' }],
+    ['get-credential', { safe: () => false, why: '`Get-Credential` opens a credential prompt' }],
+    ['enter-pssession', { safe: () => false, why: '`Enter-PSSession` opens an interactive remote session' }],
+    // `ftp -s:script` reads its commands from a file and exits.
+    ['ftp', { safe: (args) => hasArg(args, [/^-s:/iu]), why: '`ftp` waits for commands at its prompt' }],
+    ['telnet', { safe: () => false, why: '`telnet` opens an interactive session' }],
+    ['pause', { safe: () => false, why: '`pause` waits for a keypress' }],
+]);
+
+/**
+ * Shells asked to stay open after their command finishes.
+ *
+ * `bash -i`, `pwsh -NoExit` and `cmd /k` keep reading stdin, which nothing can
+ * answer. A shell with `-c` / `-Command` and no such flag runs its command and
+ * exits, so only these flags count.
+ */
+const PERSISTENT_SHELLS = new Map([
+    ['bash', [/^-[a-z]*i[a-z]*$/u]],
+    ['sh', [/^-[a-z]*i[a-z]*$/u]],
+    ['zsh', [/^-[a-z]*i[a-z]*$/u]],
+    ['fish', [/^-i$/u, /^--interactive$/u]],
+    ['pwsh', [/^-noexit$/iu]],
+    ['powershell', [/^-noexit$/iu]],
+    ['cmd', [/^\/k$/iu, /^\/\/k$/iu]],
 ]);
 
 /**
@@ -222,6 +246,27 @@ function interactiveReason(segment) {
 
     if (CONFIRM_TOOLS.has(word) && hasArg(args, CONFIRM_FLAGS)) {
         return `\`${word} -i\` asks before each action`;
+    }
+
+    // `… | Out-Host -Paging` prints a screen and waits for a key.
+    if (word === 'out-host' && hasArg(args, [/^-paging$/iu])) {
+        return '`Out-Host -Paging` waits for the next page';
+    }
+
+    // A shell asked to stay interactive keeps reading stdin after its command.
+    // Only the shell's own leading options count: `bash install.sh -i` passes
+    // `-i` to the script, and `pwsh -File build.ps1 -NoExit` does the same.
+    // `/` is an option only for `cmd`; elsewhere `/tmp/x.sh` is a script path.
+    const persistent = PERSISTENT_SHELLS.get(word);
+    if (persistent !== undefined) {
+        const slashOptions = word === 'cmd';
+        for (let k = 0; k < args.length; k += 1) {
+            const arg = args[k];
+            if (!arg.startsWith('-') && !(slashOptions && arg.startsWith('/'))) break;
+            if (persistent.some((pattern) => pattern.test(arg))) {
+                return `\`${word}\` is asked to keep the session open and wait for input`;
+            }
+        }
     }
 
     // An interpreter asked to run a file exits when the file ends; only a form with

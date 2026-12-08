@@ -40,6 +40,8 @@ const KINDS = Object.freeze({
     SERVER: 'server',
     /** A process wait (`Start-Process -Wait`, `Wait-Process`, `.WaitForExit()`). */
     PROCESS: 'process',
+    /** `Receive-Job -Wait`, which joins a detached job back into the foreground. */
+    RECEIVE: 'receive',
     /** `ping` with no packet count. */
     PING: 'ping',
     /** A blocking wait whose ceiling is too long. */

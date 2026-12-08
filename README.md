@@ -131,32 +131,62 @@ Six values are adjustable from the patch layer; each keeps its shipped default w
 
 ## Limits
 
-Detection is pattern-based, not a shell parser. These forms are **not** refused:
+Detection is pattern-based, not a shell parser. These forms are still **not**
+refused, because the command that runs is not in the call:
 
 ```sh
-bash -c "sleep 300"
-sh -c "tail -f x"
-eval "sleep 300"
+bash wait.sh                 # script file contents are not read
+powershell -File wait.ps1
+powershell -EncodedCommand <base64>
+$c = "Start-Sleep 300"; Invoke-Expression $c
+& ([scriptblock]::Create("Start-Sleep 300"))
 xargs sleep 300
-find . -exec sleep 300 \;
-(sleep 300)
-if true; then sleep 300; fi
-$(sleep 300)
+x=$(sleep 300)               # substitution inside an assignment is not read
 `sleep 300`
-timeout 10 sleep 300
+nc -l 8080                   # a listener has no end
+curl https://slow.example    # no ceiling at all
+git clone <huge repo>
+gh auth login                # interactive login flows
 ```
 
-Nested quoting, command substitution, subshells, and `if`/`then` blocks all hide the command from a per-segment regex. Closing that gap needs an AST walker over a real shell parser; this package stays dependency-free, so the gap is documented instead of papered over.
+Dynamic text (variables, `-EncodedCommand`, `[scriptblock]::Create`, `xargs`),
+script files, listeners, unbounded transfers and interactive login flows need a
+real parser, evaluation, or the file contents the host does not pass to a guard.
+They are documented rather than guessed at. Refusing every `curl` would cost
+more than it saves, so only an explicit long ceiling (`curl --max-time 600`,
+`wget -T 600`) is refused.
+
+What this fork covers beyond the per-segment rules: `bash -c "…"`, `cmd /c` and
+its `/d /q /s` forms, `node -e` (multi-line and `--eval=`), `python -c`,
+`iex` / `Invoke-Expression` / `eval` at the start of a segment, `{ … }` / `( … )`
+/ `(…)` / `$(…)` / `if … then … fi` blocks, `docker|podman|nerdctl exec|run`,
+`docker compose exec`, `kubectl exec`, `wsl`, `npm exec --` / `pnpm dlx --`,
+`Get-Content -Wait`, `Wait-Event`, `Read-Host` / `Get-Credential` /
+`Enter-PSSession` / `ftp` / `telnet` / `pause` / `more.com` / `Out-Host -Paging`
+/ `[Console]::ReadLine()`, `bash -i` / `pwsh -NoExit` / `cmd /k` (only before a
+script name), `timeout -k N DURATION` / `timeout -s SIG`, `Receive-Job -Wait`, and
+`curl --max-time` / `wget -T`.
+
+A command inside the `Start-Job { … }` / `Start-ThreadJob { … }` block is
+background work for the passes that walk into it (interpreter recursion and the
+per-segment rules), the same way the loop pass already treated it. The
+whole-text `Start-Sleep` / `WaitForExit` rules still refuse `Start-Job {
+Start-Sleep 300 }`: they cannot tell which block a match belongs to. An argument
+evaluated before the block (`Start-Job -ArgumentList (bash -c …)`) is foreground
+and refused, and `Receive-Job -Wait` joins the job back into the foreground. A
+scriptblock literal (`$sb = { iex 'Start-Sleep 300' }`) is still read as a
+command and refused: the text cannot tell a literal from a block that runs, and
+that is the fail-closed direction.
 
 A `for`/`while`/`until` loop **is** covered, because its delay is spelled out in the loop header and body even when the `;` separators split it. A loop is only measured by the `sleep` calls inside it: a loop whose body runs a slow external program (`for i in 1 2 3 4 5 6; do ./bench.exe; done`) is not refused, since nothing in the text says how long that program takes.
 
-Two further bounds apply, both failing open. A command longer than 64 KiB is analyzed only up to that cut, since real calls average a few hundred characters and scanning a megabyte costs milliseconds per tool call. A heredoc with no terminator swallows the lines after it in real shells too, so `echo hi << x` followed by `sleep 300` is allowed: bash treats the sleep as file content. The loop pass reads at most 64 loop heads and needs a `done` to be present at all, so a generated blob of unbalanced heads is left unanalysed rather than scanned to the last byte.
+Two further bounds apply, both failing open. The leading-option scan for persistent shells stops at the first value-taking option, so `bash --rcfile f -i` is allowed: guessing where an option's value ends would refuse ordinary calls. A `Start-Job` body is found by brace matching on the raw text, so a `}` inside a quoted string in the body can close the span early; that shape is contrived and errs toward a refusal, not a missed sleep. A command longer than 64 KiB is analyzed only up to that cut, since real calls average a few hundred characters and scanning a megabyte costs milliseconds per tool call. A heredoc with no terminator swallows the lines after it in real shells too, so `echo hi << x` followed by `sleep 300` is allowed: bash treats the sleep as file content. The loop pass reads at most 64 loop heads and needs a `done` to be present at all, so a generated blob of unbalanced heads is left unanalysed rather than scanned to the last byte.
 
 `tail -f --pid=N` is refused on purpose: it ends only when the watched process exits, which may be never or an hour from now.
 
-## 本 fork 的补丁（1.12.1）
+## 本 fork 的补丁（1.12.2）
 
-保留上游全部规则与测试，只补等待判定的缺口。`node test/test.mjs` 现在 559 例全绿；原有 495 例中有 3 例按 P1-4 的规则改判为拒绝（见下），其余原样通过。
+保留上游全部规则与测试，只补等待判定的缺口。`node test/test.mjs` 现在 701 例全绿；原有 495 例中有 3 例按 P1-4 的规则改判为拒绝（见下），其余原样通过。
 
 | 编号 | 缺口 | 改动 |
 | --- | --- | --- |
@@ -167,13 +197,23 @@ Two further bounds apply, both failing open. A command longer than 64 KiB is ana
 
 `timeout /t 300`（Windows 暂停）与 `timeout 300 cmd`（POSIX 上限）也按秒数判定。
 
+### 第二轮：无界挂起补漏（1.12.2）
+
+上一轮之后仍可廉价绕过的 13 类形状，全部补上；新增 114 例（含误伤回归），701 例全绿。
+
+| 组 | 缺口 | 改动 |
+| --- | --- | --- |
+| 解释器参数 | `iex` / `Invoke-Expression` / `eval` 的位置参数；`cmd /d /c`（`/c` 不是第一个 token）；跨行引号里的 `node -e` / `python -c` / `pwsh -Command` 只读到第一个换行；`node --eval=…` | `INTERPRETER_CALL` 增加三个词；`iex`/`eval` 只在段首算调用（`echo eval 'sleep 300'` 仍放行），段首判定用一次前向游标保持线性；`cmd` 旗标改为 `(?:^\|\s)(?:\/c\|\/\/c)`；读参数时把落在引号内的换行延长到引号结束（上限 8 次）；`node` 接受 `--eval=`；`Start-Job { … }` 内的调用按后台跳过 |
+| wrapper / launcher | `docker exec c sleep 300`、`docker run --rm alpine sleep 300`、`kubectl exec pod -- sleep 300`、`wsl sleep 300`、`docker compose … exec`、`npm exec -- sleep 300`、`pnpm dlx -- sleep 300`、`{ … }` / `( … )` / `(…)` / `$(…)` / `if … then` | `src/parse.js` 新增 `containerCommand`：跳过容器/镜像名与取值选项，`-d`/`--detach` 直接放行；包管理器用 `skipLauncherOptions` 吃掉 `--`；`commandOf` 跳过 `if/then/else/elif/!` 与段首的 `{`/`(`/`$(`；`basename` 去掉 `.com` |
+| follow / 交互 / 等待 | `Get-Content -Wait`；`Read-Host`/`Get-Credential`/`Enter-PSSession`/`ftp`/`telnet`/`pause`/`more.com`/`Out-Host -Paging`/`[Console]::ReadLine()`；`bash -i`/`pwsh -NoExit`/`cmd /k`；`timeout -k 5 600`；`Wait-Event`；`curl --max-time 600`/`wget -T 600` | `index.js` 增加 `Get-Content`/`gc -Wait`（`-Wait:$false` 放行）与 `transferSeconds`；`delay.js` 的 `timeoutSeconds` 跳过 `-k/-s` 的值，`processWaitReason` 增加 `Wait-Event`；`interactive.js` 补名单、`Out-Host -Paging`、`PERSISTENT_SHELLS`（只看脚本名之前的前置选项，`/` 只对 `cmd` 算选项）；`processWaitReason` 增加 `Receive-Job -Wait`；`[Console]::Read*` 用一次正则整段判定 |
+
 ## Test
 
 ```sh
 node test/test.mjs
 ```
 
-495 cases across detection, guard exemptions, interactive commands, polling bounds, prompt bounds, config handling, blocked-wait bounds, loop bounds, refusal guidance, logging bounds, per-agent state, detector cost bounds, the prompt-section contract, the kind-to-guidance contract, and a false-positive watch list; exit code 0 means all pass. `test/ab.mjs` measures the foreground-versus-background wall-clock difference and the detector's own per-call cost.
+495 cases across detection, guard exemptions, interactive commands, polling bounds, prompt bounds, config handling, blocked-wait bounds, loop bounds, refusal guidance, logging bounds, per-agent state, detector cost bounds, the prompt-section contract, the kind-to-guidance contract, and a false-positive watch list; exit code 0 means all pass. This fork brings it to 701. `test/ab.mjs` measures the foreground-versus-background wall-clock difference and the detector's own per-call cost.
 ## License
 
 MIT

@@ -1,4 +1,4 @@
-# 审查与验收记录（fork 1.12.1）
+# 审查与验收记录（fork 1.12.1 / 1.12.2）
 
 本 fork 只补 HANDOFF 第 4 节的等待判定缺口，规则与测试沿用上游。下面的记录是上传前的
 独立性审查与实测证据。
@@ -146,3 +146,47 @@ smaller timeout.」且不含 `job_output`；默认 `wait_agent()`（宿主默认
 64 KiB 病态输入（重复解释器词、重复 `Start-Sleep`、未闭合引号、`Start-Job` 泛滥、嵌套
 括号、heredoc 泛滥等）实测最慢 21 ms；原始命令超过 64 KiB 时只分析前 64 KiB（与上游
 `MAX_SCAN_CHARS` 一致，fail open）。
+
+## 第二轮补漏（1.12.2）
+
+2026-12-08，在 1.12.1 的 fork 之上继续补「能真正卡住回合」的剩余形状。基线 commit
+`76278b2`（1.12.1 的文档提交），改动全部在工作区，未提交。
+
+### 背景
+
+独立调研子代理实测 1.12.1 仍有 13 类无界挂起可被廉价绕过：`iex`/`eval`、`cmd /d /c`、
+容器/wsl 直跑、`Get-Content -Wait`、`Read-Host` 家族、`-i`/`-NoExit`/`/k`、`{ }`/`( )`/
+`if-then`、跨行引号参数、`node --eval=`、`timeout -k/-s`、`Wait-Event`、显式长
+`--max-time`、`npm exec --`。另有两类需要产品层解决：脚本文件内容、动态命令文本
+（`-EncodedCommand`、变量、`[scriptblock]::Create`、`xargs`）。
+
+### 改动
+
+| 组 | 改动 | 文件 |
+| --- | --- | --- |
+| 解释器参数 | `iex`/`Invoke-Expression`/`eval` 段首位置参数；`cmd /d /q /s /c`、`//c`；跨行引号延长（上限 8 次）；`node --eval=`；`Start-Job { … }` 内的调用按后台跳过 | `index.js` |
+| wrapper / launcher | 容器（docker/podman/nerdctl/kubectl/wsl/compose）、`npm exec --`/`pnpm dlx --`、shell 关键字、段首 `{`/`(`/`$(`、`.com` | `src/parse.js` |
+| follow / 交互 / 等待 | `Get-Content -Wait`、`Wait-Event`、`Receive-Job -Wait`、`curl --max-time`/`wget -T`、`timeout -k/-s`、交互名单、持久 shell（只看脚本名前的前置选项）、`Out-Host -Paging`、`[Console]::Read*` | `index.js`、`src/rules/*.js` |
+| 文档 | Limits 重写，明确仍接受的边界（脚本文件、`-EncodedCommand`、变量、`xargs`、监听器、无上限 curl、`x=$(…)`、scriptblock 字面量、引号内花括号） | `README.md` |
+
+### 审查结果（同一子代理，保留上下文）
+
+| 轮次 | 结论 | BLOCK |
+| --- | --- | --- |
+| 1 | BLOCK 3 条 | 持久 shell 把脚本自己的 `-i` 当 shell 旗标；`(sleep 300)` 仍放行；`Start-Job { iex … }` 被误拒 |
+| 2 | BLOCK 3 条 | 绝对路径 `/tmp/x.sh` 被当成选项；`Start-Job … \| Receive-Job -Wait` 漏判、`-ArgumentList (…)` 误判；README 的 Start-Job 声明过宽 |
+| 3 | PASS | 三条均关闭，无新大问题 |
+| 4 | PASS | PASS 后仅改 `Receive-Job -Wait` 文案（新增 `receive` kind）与 README 说明，增量确认 |
+
+审查者第三轮原话（节选，当时计数 700）：
+
+> 三条修复均已关闭，未发现新的大问题。…… sleep-guard 700/700，误伤清单 40 条 0 误拒；
+> wait-guard 54/54、_accept.mjs 28/28。…… 旧测试无删除行；无 node_modules 改动；LICENSE 在。
+
+最后一处文案增量（`receive` kind）后为 701/701。
+
+### 测试与性能
+
+- `node test/test.mjs`：701/701（1.12.1 的 587 + 新增 114），误伤清单 40 条 0 误拒。
+- 64 KiB 病态输入最慢约 16 ms（`Start-Job`×2000）；1 MB 命令 7 ms；n→2n 未见超线性。
+- 未向上游开 PR；未推送。

@@ -27,7 +27,7 @@ import { MAX_SCAN_CHARS, dropHereStrings, dropHeredocs, stripQuoted, dropRedirec
 import { commandOf, hasArg } from './src/parse.js';
 import { formatSeconds } from './src/format.js';
 import { FOLLOW, SHORT_CIRCUIT, KINDS, verdict } from './src/rules/shared.js';
-import { sleepSeconds, pingBounded, pingCountSeconds, processWaitReason, waitForExitReason, timeoutSeconds, devServerReason, START_SLEEP, loopReason, powerShellLoopReason } from './src/rules/delay.js';
+import { sleepSeconds, pingBounded, pingCountSeconds, processWaitReason, waitForExitReason, timeoutSeconds, transferSeconds, devServerReason, START_SLEEP, loopReason, powerShellLoopReason, detachedSpans } from './src/rules/delay.js';
 import { interactiveReason } from './src/rules/interactive.js';
 import { waitReason } from './src/rules/wait.js';
 
@@ -245,6 +245,9 @@ function resolveSettings(config) {
  */
 export const INTERACTIVE_PREFIX = 'interactive: ';
 
+/** A `[Console]::ReadLine()` / `ReadKey()` call: it waits for typed input. */
+const CONSOLE_READ = /\[\s*(?:System\.)?Console\s*\]\s*::\s*Read(?:Line|Key)\s*\(/iu;
+
 /**
  * Remove {@link INTERACTIVE_PREFIX} from the front of a reason.
  *
@@ -302,7 +305,7 @@ const MAX_NEST_CHARS = 65536;
  * of the line inside the match itself copied it once per candidate word, which
  * turned a 64 KiB line with thousands of candidates into a quadratic scan.
  */
-const INTERPRETER_CALL = /\b(pwsh|powershell|cmd|bash|sh|node|python3?|py)(?:\.(?:exe|cmd|bat|ps1))?["']?(?=\s)/giu;
+const INTERPRETER_CALL = /\b(pwsh|powershell|cmd|bash|sh|node|python3?|py|iex|invoke-expression|eval)(?:\.(?:exe|cmd|bat|ps1))?["']?(?=\s)/giu;
 
 /** Longest argument text read from one interpreter call. */
 const MAX_ARG_CHARS = 8192;
@@ -467,6 +470,26 @@ function interpreterBodies(command) {
     const { quoted, comments } = scanStructure(masked);
     const quotedAt = rangeCursor(quoted);
     const commentAt = rangeCursor(comments);
+    // A `Start-Job { … }` body runs detached, so a command inside it does not
+    // hold the turn — the same policy the loop pass follows. Without this,
+    // `Start-Job { iex 'Start-Sleep 300' }` was refused while the identical
+    // `Start-Job { Start-Sleep 300 }` was allowed. A `Start-Job` inside a quote
+    // or a comment is text, not a job, and must not open a span: separate
+    // cursors are used so the main scan's cursors stay untouched.
+    const detachedQuotedAt = rangeCursor(quoted);
+    const detachedCommentAt = rangeCursor(comments);
+    const detachedSpansOf = () => {
+        if (!/\bStart-(?:Job|ThreadJob)\b/u.test(masked)) return [];
+        return detachedSpans(masked)
+            .filter(([start]) => detachedQuotedAt(start) === null && detachedCommentAt(start) === null)
+            // The detached body is the brace block, not the whole call: an
+            // argument evaluated before the brace (`-ArgumentList (bash -c …)`)
+            // still runs in the foreground.
+            .map(([start, end]) => [masked.indexOf('{', start), end])
+            .filter(([brace, end]) => brace >= 0 && brace <= end);
+    };
+    const detached = detachedSpansOf();
+    const inDetached = (index) => detached.some(([start, end]) => index >= start && index <= end);
     const out = [];
     const pattern = new RegExp(INTERPRETER_CALL.source, INTERPRETER_CALL.flags);
     // The verdict for one quoted passage is cached: every word inside it asks the
@@ -476,6 +499,22 @@ function interpreterBodies(command) {
     // Total argument text one passage may add up: a line full of real calls must
     // not each copy its own 8 KiB.
     let argBudget = MAX_NEST_CHARS;
+    // `iex` / `eval` only count at the start of a segment; one forward pointer
+    // keeps that test linear instead of scanning back per candidate word.
+    let segHasWord = false;
+    let sepScan = 0;
+    const atSegmentStart = (index) => {
+        while (sepScan < index) {
+            const char = masked[sepScan];
+            if (char === ';' || char === '|' || char === '&' || char === '\n' || char === '{' || char === '(') {
+                segHasWord = false;
+            } else if (!/\s/u.test(char)) {
+                segHasWord = true;
+            }
+            sepScan += 1;
+        }
+        return !segHasWord;
+    };
     let match;
     while ((match = pattern.exec(masked)) !== null) {
         // Restart just past the interpreter word, so the rest of the line is
@@ -492,17 +531,41 @@ function interpreterBodies(command) {
         }
         const lead = match.index === 0 ? '' : masked[match.index - 1];
         if (lead !== '' && !INTERPRETER_LEAD.test(lead)) continue;
-        // Every one of these interpreters takes its command from a flag, and the
-        // flag comes first: `-c`, `-e`, `-Command`, `/c`. A word followed by
-        // something else is an argument or a name, and reading its line would
-        // only copy text that cannot be a call.
+        if (inDetached(match.index)) continue;
         let cursor = match.index + match[0].length;
         while (cursor < masked.length && /\s/u.test(masked[cursor])) cursor += 1;
+        const name = match[1].toLowerCase();
+        // `iex` / `Invoke-Expression` / bash `eval` take the command as a
+        // positional argument instead of behind a flag. Only a segment head
+        // counts: `echo eval 'sleep 300'` prints the word, it does not run it.
+        if (name === 'iex' || name === 'invoke-expression' || name === 'eval') {
+            if (!atSegmentStart(match.index)) continue;
+            if (argBudget <= 0) break;
+            const text = masked.slice(cursor, cursor + MAX_ARG_CHARS);
+            argBudget -= text.length;
+            // bash's `eval -- 'cmd'` ends its own options before the command.
+            const inner = interpreterArgument(text.replace(/^--\s+/u, ''), 'rest');
+            if (inner !== null) out.push({ inner, program: null });
+            continue;
+        }
+        // Every other interpreter takes its command from a flag, and the flag
+        // comes first: `-c`, `-e`, `-Command`, `/c`. A word followed by
+        // something else is an argument or a name, and reading its line would
+        // only copy text that cannot be a call.
         if (masked[cursor] !== '-' && masked[cursor] !== '/') continue;
         if (argBudget <= 0) break;
-        const name = match[1].toLowerCase();
-        const lineEnd = masked.indexOf('\n', cursor);
-        const args = masked.slice(cursor, Math.min(lineEnd < 0 ? masked.length : lineEnd, cursor + MAX_ARG_CHARS));
+        // A newline inside a quoted argument does not end the argument: a
+        // multi-line `node -e "…"` program continues until the quote closes.
+        let lineEnd = masked.indexOf('\n', cursor);
+        if (lineEnd < 0) lineEnd = masked.length;
+        for (let guard = 0; guard < 8 && lineEnd < masked.length; guard += 1) {
+            const span = quotedAt(lineEnd);
+            if (span === null) break;
+            const next = masked.indexOf('\n', span[1] + 1);
+            if (next < 0) { lineEnd = masked.length; break; }
+            lineEnd = next;
+        }
+        const args = masked.slice(cursor, Math.min(lineEnd, cursor + MAX_ARG_CHARS));
         argBudget -= args.length;
         if (name === 'pwsh' || name === 'powershell') {
             const flag = /(?:^|\s)-(?:command|c)(?=\s|$)/iu.exec(args);
@@ -512,9 +575,9 @@ function interpreterBodies(command) {
             continue;
         }
         if (name === 'cmd') {
-            const flag = /^\s*\/c(?=\s|$)/iu.exec(args);
+            const flag = /(?:^|\s)(?:\/c|\/\/c)(?=\s|$)/iu.exec(args);
             if (flag === null) continue;
-            const inner = interpreterArgument(args.slice(flag[0].length), 'rest');
+            const inner = interpreterArgument(args.slice(flag.index + flag[0].length), 'rest');
             if (inner !== null) out.push({ inner, program: null });
             continue;
         }
@@ -526,7 +589,7 @@ function interpreterBodies(command) {
             continue;
         }
         if (name === 'node') {
-            const flag = /(?:^|\s)(?:-e|--eval)(?=\s|$)/iu.exec(args);
+            const flag = /(?:^|\s)(?:-e|--eval)(?:=|\s|$)/iu.exec(args);
             if (flag === null) continue;
             const inner = interpreterArgument(args.slice(flag.index + flag[0].length), 'next');
             if (inner !== null) out.push({ inner, program: 'js' });
@@ -629,6 +692,11 @@ export function findInteractive(command) {
 
 /** {@link findInteractive} on already-prepared text, as a verdict. */
 function interactiveIn(text) {
+    // `[Console]::ReadLine()` is a method call, not a command word, so no segment
+    // sees it; it waits for typed input exactly like `Read-Host`.
+    if (CONSOLE_READ.test(text)) {
+        return verdict(KINDS.INTERACTIVE, `${INTERACTIVE_PREFIX}a [Console] read that waits for typed input`);
+    }
     for (const { text: body } of segments(text)) {
         const reason = interactiveReason(body);
         if (reason !== null) return verdict(KINDS.INTERACTIVE, `${INTERACTIVE_PREFIX}${reason}`);
@@ -703,9 +771,25 @@ function blockingIn(text, minSeconds, platform = process.platform) {
             continue;
         }
 
+        // `curl --max-time 600` / `wget -T 600` state a transfer ceiling that
+        // still freezes the turn for ten minutes when the server stalls.
+        if (word === 'curl' || word === 'wget') {
+            const transfer = transferSeconds(word, args);
+            if (transfer !== null && transfer >= minSeconds) {
+                return verdict(KINDS.SLEEP, `a ${formatSeconds(transfer)} transfer timeout`);
+            }
+        }
+
         // `tail -f` / `-F` / `--follow` never returns on its own.
         if (word === 'tail' && hasArg(args, FOLLOW)) {
             return verdict(KINDS.FOLLOW, 'a following `tail` that never returns');
+        }
+
+        // `Get-Content -Wait` follows the file the same way `tail -f` does.
+        // `-Wait:$false` states it does not, so only the bare and true forms count.
+        if ((word === 'get-content' || word === 'gc')
+            && hasArg(args, [/^-wait(?::\s*(?:true|1|\$true))?$/iu])) {
+            return verdict(KINDS.FOLLOW, 'a `Get-Content -Wait` that never returns');
         }
 
         // `watch` re-runs its command forever.
@@ -806,6 +890,10 @@ export function guidanceFor(found) {
             return 'Start it in a background job and collect it with job_output, or give the wait a '
                 + 'timeout (-Timeout for the cmdlets, WaitForExit(30000) for the method) so it '
                 + 'returns on its own.';
+        // `Receive-Job` has no `-Timeout`; the fix is to stop joining the job.
+        case KINDS.RECEIVE:
+            return 'Read the job without `-Wait` (`Receive-Job` or `-Wait:$false`) and decide from what '
+                + 'it has so far, or end the turn and let the completion notice open the next one.';
         case KINDS.WAIT:
             return 'Pass a shorter timeout_ms, or read the job with job_output({ wait: false }) '
                 + 'between steps and decide again.';

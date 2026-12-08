@@ -110,6 +110,44 @@ const INTERACTIVE = [
     ['other', 'git status', 'ALLOW'],
     ['other', 'echo "sudo vim file"', 'ALLOW'],
     ['other', 'cd /tmp && vim notes.txt', 'BLOCK'],
+    // Prompts that are not command words: cmdlets, console reads, pagers.
+    ['prompt', 'Read-Host "Name"', 'BLOCK'],
+    ['prompt', 'Get-Credential', 'BLOCK'],
+    ['prompt', 'Enter-PSSession box', 'BLOCK'],
+    ['prompt', 'ftp host', 'BLOCK'],
+    ['prompt', 'ftp -s:cmds.txt host', 'ALLOW'],
+    ['prompt', 'telnet host 23', 'BLOCK'],
+    ['prompt', 'pause', 'BLOCK'],
+    ['prompt', 'more.com app.log', 'BLOCK'],
+    ['prompt', 'dir | Out-Host -Paging', 'BLOCK'],
+    ['prompt', '[Console]::ReadLine()', 'BLOCK'],
+    ['prompt', '[System.Console]::ReadKey()', 'BLOCK'],
+    // A shell asked to stay open after its command.
+    ['shell', 'bash -i', 'BLOCK'],
+    ['shell', 'bash -i script.sh', 'BLOCK'],
+    ['shell', 'bash -i /tmp/x.sh', 'BLOCK'],
+    ['shell', 'bash -ic "echo hi"', 'BLOCK'],
+    ['shell', 'pwsh -NoExit -Command "Get-Date"', 'BLOCK'],
+    ['shell', 'pwsh -NoExit -File x.ps1', 'BLOCK'],
+    ['shell', 'pwsh -NoExit -File /tmp/x.ps1', 'BLOCK'],
+    ['shell', 'cmd /k dir', 'BLOCK'],
+    ['shell', 'cmd /q /k dir', 'BLOCK'],
+    // The flags after the script name belong to the script, not to the shell.
+    // An absolute path is a script name too, not an option.
+    ['other', 'bash install.sh -i', 'ALLOW'],
+    ['other', 'bash deploy.sh -i --fast', 'ALLOW'],
+    ['other', 'bash /tmp/install.sh -i', 'ALLOW'],
+    ['other', 'bash /c/Users/u/install.sh -i', 'ALLOW'],
+    ['other', 'pwsh -File build.ps1 -NoExit', 'ALLOW'],
+    ['other', 'pwsh -File /tmp/build.ps1 -NoExit', 'ALLOW'],
+    ['other', 'fish run.fish -i', 'ALLOW'],
+    ['other', 'fish /usr/local/bin/run.fish -i', 'ALLOW'],
+    // Batch forms stay allowed.
+    ['other', 'bash -c "echo hi"', 'ALLOW'],
+    ['other', 'bash script.sh', 'ALLOW'],
+    ['other', 'pwsh -NoProfile -Command "Get-Date"', 'ALLOW'],
+    ['other', 'cmd /c dir', 'ALLOW'],
+    ['other', 'echo "[Console]::ReadLine()"', 'ALLOW'],
 ];
 
 /** Detector cases: category, command line, expected verdict. */
@@ -608,6 +646,99 @@ const DETECT = [
     // A real loop after a closed here-string is still a command.
     ['heredoc', "$s = @'\nsleep 300\n'@\nfor i in $(seq 1 40); do sleep 30; done", 'BLOCK'],
 
+    // --- interpreter arguments: positional commands and multi-line programs ---
+    ['interpreter', 'iex "Start-Sleep 300"', 'BLOCK'],
+    ['interpreter', "Invoke-Expression 'sleep 300'", 'BLOCK'],
+    ['interpreter', "bash -c \"eval 'sleep 300'\"", 'BLOCK'],
+    ['interpreter', "eval -- 'sleep 300'", 'BLOCK'],
+    ['interpreter', "(iex 'sleep 300')", 'BLOCK'],
+    ['interpreter', 'echo eval \'sleep 300\'', 'ALLOW'],
+    ['interpreter', 'git commit -m "iex Start-Sleep 300"', 'ALLOW'],
+    ['interpreter', 'node -e "eval(\'1\')"', 'ALLOW'],
+    ['interpreter', 'cmd /d /c "timeout /t 300"', 'BLOCK'],
+    ['interpreter', 'cmd /d /s /c "ping -n 600 127.0.0.1"', 'BLOCK'],
+    ['interpreter', 'cmd /q /c "timeout /t 300"', 'BLOCK'],
+    ['interpreter', 'cmd //c "timeout /t 300"', 'BLOCK'],
+    ['interpreter', 'cmd /d "dir"', 'ALLOW'],
+    ['interpreter', 'node -e "\nsetTimeout(()=>{},300000)"', 'BLOCK'],
+    ['interpreter', 'node -e "console.log(1)\nsetTimeout(()=>{},300000)"', 'BLOCK'],
+    ['interpreter', 'python -c "import time\ntime.sleep(300)"', 'BLOCK'],
+    ['interpreter', 'pwsh -Command "x\nStart-Sleep 300"', 'BLOCK'],
+    ['interpreter', 'bash -c "echo a\nsleep 300"', 'BLOCK'],
+    ['interpreter', 'node --eval="setTimeout(()=>{},300000)"', 'BLOCK'],
+    ['interpreter', 'node --eval="console.log(1)"', 'ALLOW'],
+
+    // --- wrappers, launchers and container runtimes ---
+    ['wrapper', 'docker exec c sleep 300', 'BLOCK'],
+    ['wrapper', 'docker run --rm alpine sleep 300', 'BLOCK'],
+    ['wrapper', 'docker run -e FOO=1 alpine sleep 300', 'BLOCK'],
+    ['wrapper', 'docker exec -u root c sleep 300', 'BLOCK'],
+    ['wrapper', 'docker run -d alpine sleep 300', 'ALLOW'],
+    ['wrapper', 'docker run --detach alpine sleep 300', 'ALLOW'],
+    ['wrapper', 'docker run --rm alpine echo hi', 'ALLOW'],
+    ['wrapper', 'docker run --name foo -d alpine', 'ALLOW'],
+    ['wrapper', 'docker compose -f box.yml exec svc sleep 300', 'BLOCK'],
+    ['wrapper', 'docker compose up -d', 'ALLOW'],
+    ['wrapper', 'kubectl exec pod -- sleep 300', 'BLOCK'],
+    ['wrapper', 'kubectl exec -it pod -c main -- sleep 300', 'BLOCK'],
+    ['wrapper', 'kubectl run mypod --image=nginx -- sleep 300', 'ALLOW'],
+    ['wrapper', 'wsl sleep 300', 'BLOCK'],
+    ['wrapper', 'wsl -- sleep 300', 'BLOCK'],
+    ['wrapper', 'wsl -d Ubuntu sleep 300', 'BLOCK'],
+    ['wrapper', 'wsl --list', 'ALLOW'],
+    ['wrapper', 'npm exec -- sleep 300', 'BLOCK'],
+    ['wrapper', 'pnpm dlx -- sleep 300', 'BLOCK'],
+    ['wrapper', 'npm exec --yes -- sleep 300', 'BLOCK'],
+    ['wrapper', '{ sleep 300; }', 'BLOCK'],
+    ['wrapper', '( sleep 300 )', 'BLOCK'],
+    ['wrapper', '(sleep 300)', 'BLOCK'],
+    ['wrapper', '$(sleep 300)', 'BLOCK'],
+    ['wrapper', '(sleep 300; echo x)', 'BLOCK'],
+    ['wrapper', '(ls dir)', 'ALLOW'],
+    ['wrapper', 'if true; then sleep 300; fi', 'BLOCK'],
+    ['wrapper', 'for i in 1 2; do sleep 60; echo $i', 'ALLOW'],
+    // A command substitution inside an assignment is a known boundary: the
+    // assignment prefix keeps the opener away from the segment head.
+    ['wrapper', 'x=$(sleep 300)', 'ALLOW'],
+    // `Start-Job { … }` runs detached, so its body does not hold the turn; the
+    // same policy the loop pass already applied.
+    ['interpreter', "Start-Job { iex 'Start-Sleep 300' }", 'ALLOW'],
+    ['interpreter', "Start-Job -ScriptBlock { Invoke-Expression 'Start-Sleep 300' }", 'ALLOW'],
+    ['interpreter', "Start-Job { bash -c 'sleep 300' }", 'ALLOW'],
+    // Joining the job back into the foreground is not background work.
+    ['interpreter', 'Start-Job { bash -c "sleep 300" } | Receive-Job -Wait', 'BLOCK'],
+    ['interpreter', 'Start-Job -ArgumentList (bash -c "sleep 300") -ScriptBlock { param($a) }', 'BLOCK'],
+    // The whole-text Start-Sleep rule still sees inside a Start-Job block.
+    ['interpreter', 'Start-Job { Start-Sleep 300 }', 'BLOCK'],
+    ['interpreter', "& { iex 'sleep 300' }", 'BLOCK'],
+    ['interpreter', "if (1) { iex 'sleep 300' }", 'BLOCK'],
+
+    // --- follow, transfer and timeout ceilings ---
+    ['follow', 'Get-Content app.log -Wait', 'BLOCK'],
+    ['follow', 'gc x -Wait', 'BLOCK'],
+    ['follow', 'Get-Content x -Wait:$true', 'BLOCK'],
+    ['follow', 'Get-Content x -Wait:$false', 'ALLOW'],
+    ['follow', 'Get-Content x -Tail 20', 'ALLOW'],
+    ['timeout', 'timeout -k 5 600 npm test', 'BLOCK'],
+    ['timeout', 'timeout -s KILL 600 npm test', 'BLOCK'],
+    ['timeout', 'timeout --kill-after=5 600 npm test', 'BLOCK'],
+    ['timeout', 'timeout --help', 'ALLOW'],
+    ['timeout', 'timeout 19 npm test', 'ALLOW'],
+    ['transfer', 'curl --max-time 600 https://x', 'BLOCK'],
+    ['transfer', 'curl --max-time=600 https://x', 'BLOCK'],
+    ['transfer', 'curl -m 600 https://x', 'BLOCK'],
+    ['transfer', 'curl --connect-timeout 5 https://x', 'ALLOW'],
+    ['transfer', 'curl -T 600 https://x', 'ALLOW'],
+    ['transfer', 'wget -T 600 https://x', 'BLOCK'],
+    ['transfer', 'wget --timeout=600 https://x', 'BLOCK'],
+    ['procwait', 'Wait-Event', 'BLOCK'],
+    ['procwait', 'Wait-Event -Timeout 600', 'BLOCK'],
+    ['procwait', 'Wait-Event -Timeout 5', 'ALLOW'],
+    // `Receive-Job -Wait` joins a detached job back into the foreground.
+    ['procwait', 'Receive-Job -Wait', 'BLOCK'],
+    ['procwait', 'Receive-Job -Wait:$false', 'ALLOW'],
+    ['procwait', 'Receive-Job', 'ALLOW'],
+
     // --- unrelated commands ---
     ['other', 'echo hi', 'ALLOW'],
     ['other', 'ls -la', 'ALLOW'],
@@ -702,6 +833,18 @@ const FALSE_POSITIVE = [
     'command -v sleep',
     'sleep 300 &',
     "cat > run.sh <<'EOF'\nsleep 300\nEOF",
+    // Shapes the new rules must keep out of: a word that is only text, a
+    // detached container, a bounded transfer, a batch shell.
+    'echo eval \'sleep 300\'',
+    'git commit -m "iex Start-Sleep 300"',
+    'docker run -d alpine sleep 300',
+    'kubectl run mypod --image=nginx -- sleep 300',
+    'bash script.sh',
+    'cmd /c dir',
+    'curl --connect-timeout 5 https://x',
+    'curl -T 600 https://x',
+    'Get-Content app.log -Tail 50',
+    'timeout 19 npm test',
 ];
 
 /** Config cases: [category, config, exec, expected]. Each mounts its own guard. */
@@ -1128,6 +1271,7 @@ for (const [category, config, exec, expected] of CONFIG) {
         ['server', 'a dev server that never returns', /a server is meant to outlive/],
         ['ping', 'a `ping` without a count that never returns', /Bound the run with a packet count/],
         ['process', 'a `Start-Process -Wait`/`Wait-Process` with no timeout that lasts as long as the process does', /give the wait a timeout/],
+        ['receive', 'a `Receive-Job -Wait` that waits for the job to finish', /without `-Wait`/],
         ['wait', 'a 600s blocking wait', /Pass a shorter timeout_ms/],
         ['interactive', 'interactive: `sudo` waits for a password', /Make it non-interactive/],
     ];

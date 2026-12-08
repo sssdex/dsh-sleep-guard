@@ -16,10 +16,12 @@ export {
     processWaitReason,
     waitForExitReason,
     timeoutSeconds,
+    transferSeconds,
     devServerReason,
     START_SLEEP,
     loopReason,
     powerShellLoopReason,
+    detachedSpans,
 };
 
 const UNIT_SECONDS = Object.freeze({ '': 1, s: 1, m: 60, h: 3600, d: 86400 });
@@ -182,9 +184,17 @@ function processWaitReason(word, args, minSeconds) {
         if (seconds >= minSeconds) return verdict(KINDS.PROCESS, `a Start-Process -Wait bounded at ${formatSeconds(seconds)}, which still holds the turn`);
         return null;
     }
-    if (word === 'wait-process' || word === 'wait-job') {
+    if (word === 'receive-job') {
+        // `Receive-Job -Wait` collects the output only after every job finishes,
+        // which pulls a detached 300 s sleep back into the foreground. Without
+        // `-Wait` it returns what the job has so far and does not block.
+        return hasFlag('Wait')
+            ? verdict(KINDS.RECEIVE, 'a `Receive-Job -Wait` that waits for the job to finish')
+            : null;
+    }
+    if (word === 'wait-process' || word === 'wait-job' || word === 'wait-event') {
         // `-Timeout` bounds the wait; without it the cmdlet waits forever.
-        if (seconds === null) return verdict(KINDS.PROCESS, 'a `Wait-Process`/`Wait-Job` with no timeout that waits forever');
+        if (seconds === null) return verdict(KINDS.PROCESS, 'a `Wait-Process`/`Wait-Job`/`Wait-Event` with no timeout that waits forever');
         if (seconds >= minSeconds) return verdict(KINDS.PROCESS, `a ${formatSeconds(seconds)} process wait`);
         return null;
     }
@@ -241,10 +251,53 @@ function timeoutSeconds(args) {
             return /^\d+(?:\.\d+)?$/u.test(args[i + 1] ?? '') ? Number(args[i + 1]) : null;
         }
     }
-    // POSIX `timeout [-k N] DURATION command`; the duration is the first word
-    // that is not an option. `timeout --help` states none and falls out here.
-    const duration = args.find(arg => !arg.startsWith('-') && arg !== '');
-    return duration === undefined ? null : toSeconds(duration);
+    // POSIX `timeout [-k N] [-s SIG] DURATION command`; the duration is the first
+    // word that is not an option and not the value of one. `timeout -k 5 600 cmd`
+    // used to read `5` as the duration and allow ten minutes.
+    let i = 0;
+    while (i < args.length) {
+        const arg = args[i];
+        if (arg === '') { i += 1; continue; }
+        if (arg === '-k' || arg === '--kill-after' || arg === '-s' || arg === '--signal') { i += 2; continue; }
+        if (arg.startsWith('--kill-after=') || arg.startsWith('--signal=')) { i += 1; continue; }
+        if (arg.startsWith('-')) { i += 1; continue; }
+        return toSeconds(arg);
+    }
+    return null;
+}
+
+/**
+ * The transfer ceiling a `curl`/`wget` invocation states, in seconds, or null.
+ *
+ * Both tools wait without a bound by default, which is why an explicit long
+ * ceiling is the same hold as a `sleep`: `curl --max-time 600` sits for ten
+ * minutes even when the server never answers. Only the options that bound the
+ * *whole* transfer are read: `--connect-timeout` bounds one phase, and curl's
+ * `-T` uploads a file, so it is not a timeout at all.
+ *
+ * @param {string} word - lower-cased command word (`curl` or `wget`).
+ * @param {string[]} args
+ * @returns {number | null}
+ */
+function transferSeconds(word, args) {
+    const flags = word === 'curl'
+        ? new Set(['--max-time', '-m'])
+        : new Set(['-T', '--timeout']);
+    for (let i = 0; i < args.length; i += 1) {
+        const arg = args[i];
+        const joined = /^([^=]+)=(.*)$/u.exec(arg);
+        if (joined !== null && flags.has(joined[1])) {
+            const seconds = toSeconds(joined[2]);
+            if (seconds !== null) return seconds;
+            continue;
+        }
+        if (flags.has(arg)) {
+            const seconds = toSeconds(args[i + 1]);
+            if (seconds !== null) return seconds;
+            i += 1;
+        }
+    }
+    return null;
 }
 
 /** Script names that start a long-running dev server. */
