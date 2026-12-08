@@ -534,6 +534,41 @@ function startSleepTotal(text) {
 }
 
 /**
+ * The `Start-Job` / `Start-ThreadJob { … }` blocks of a passage.
+ *
+ * One forward walk over the braces finds every block, so a passage with a
+ * thousand heads and few closing braces cannot cost a rescan of the body per
+ * head. Heads without a closing brace, and blocks past the head budget, are left
+ * out: unbalanced text fails open.
+ *
+ * @param {string} text
+ * @returns {[number, number][]} start (the `Start-Job` word) and end index of
+ *   each block, in order.
+ */
+function detachedSpans(text) {
+    const heads = [];
+    for (const match of text.matchAll(PS_BACKGROUND)) {
+        const brace = text.indexOf('{', match.index + match[0].length);
+        if (brace < 0 || brace - match.index > PS_HEADER_CHARS) continue;
+        heads.push([match.index, brace]);
+        if (heads.length >= PS_LOOP_BUDGET) break;
+    }
+    if (heads.length === 0) return [];
+    const closes = new Map();
+    const stack = [];
+    for (let i = 0; i < text.length; i += 1) {
+        if (text[i] === '{') stack.push(i);
+        else if (text[i] === '}' && stack.length > 0) closes.set(stack.pop(), i);
+    }
+    const spans = [];
+    for (const [start, brace] of heads) {
+        const end = closes.get(brace);
+        if (end !== undefined) spans.push([start, end]);
+    }
+    return spans;
+}
+
+/**
  * A loop body with every `Start-Job { … }` script block blanked out.
  *
  * A `Start-Job` inside the loop is background work: `for (…) { Start-Job {
@@ -543,12 +578,7 @@ function startSleepTotal(text) {
  * next to the `Start-Job` still is.
  */
 function withoutDetached(text) {
-    const spans = [];
-    for (const match of text.matchAll(PS_BACKGROUND)) {
-        const brace = text.indexOf('{', match.index + match[0].length);
-        if (brace < 0) continue;
-        spans.push([match.index, braceBody(text, brace, LOOP_BODY_CHARS).end]);
-    }
+    const spans = detachedSpans(text);
     if (spans.length === 0) return text;
     let out = '';
     let last = 0;
@@ -588,12 +618,7 @@ function withoutDetached(text) {
 function powerShellLoopReason(text, minSeconds) {
     if (!text.includes('{') || !text.includes('}')) return null;
     // Ranges of `Start-Job { … }` bodies; a head inside one is background work.
-    const detached = [];
-    for (const match of text.matchAll(PS_BACKGROUND)) {
-        const brace = text.indexOf('{', match.index + match[0].length);
-        if (brace < 0 || brace - match.index > PS_HEADER_CHARS) continue;
-        detached.push([brace, braceBody(text, brace, LOOP_BODY_CHARS).end]);
-    }
+    const detached = detachedSpans(text);
     const isDetached = (index) => detached.some(([start, end]) => index >= start && index <= end);
 
     const judge = (kind, header, body, trailing, index, passes) => {

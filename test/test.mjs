@@ -434,7 +434,22 @@ const DETECT = [
     ['interpreter', 'echo hi # pwsh -Command "Start-Sleep 300"', 'ALLOW'],
     ['interpreter', 'npm test # was: node -e "setTimeout(()=>{},300000)"', 'ALLOW'],
     ['interpreter', 'ls # <# bash -c "sleep 300" #>', 'ALLOW'],
+    // Heredoc and here-string bodies are file contents, not commands: writing a
+    // script that itself runs a long sleep is not running one.
+    ['interpreter', `cat > run.sh <<'EOF'\n#!/bin/bash\nbash -c "sleep 300"\nEOF`, 'ALLOW'],
+    ['interpreter', `cat > notes.md <<'EOF'\nRun: node -e "setTimeout(()=>{},300000)"\nEOF`, 'ALLOW'],
+    ['interpreter', `cat > t.txt <<'EOF'\npwsh -Command "Start-Sleep 300"\nEOF`, 'ALLOW'],
+    ['interpreter', `$script = @'\nbash -c "sleep 300"\n'@`, 'ALLOW'],
+    // ...but a call after the body is a command again.
+    ['interpreter', `cat > a.sh <<'EOF'\nx\nEOF\nbash -c "sleep 300"`, 'BLOCK'],
     ['interpreter', 'echo "cmd /c nothing" # pwsh -Command "sleep 300"', 'ALLOW'],
+    // Other flags may come first; the interpreter word still has to be there.
+    ['interpreter', 'python -u -c "import time; time.sleep(300)"', 'BLOCK'],
+    ['interpreter', 'python -3.9 -c "import time; time.sleep(300)"', 'BLOCK'],
+    ['interpreter', 'node --input-type=module -e "setTimeout(()=>{},300000)"', 'BLOCK'],
+    ['interpreter', 'bash -x -c "sleep 300"', 'BLOCK'],
+    ['interpreter', 'powershell.exe -NoLogo -Command "Start-Sleep 300"', 'BLOCK'],
+    ['interpreter', 'python -m pytest', 'ALLOW'],
 
     // --- an unpaired apostrophe must not swallow the rest of the line ---
     ['quoting', "echo it's && sleep 300", 'BLOCK'],

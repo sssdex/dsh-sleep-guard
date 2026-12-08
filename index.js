@@ -460,25 +460,50 @@ function interpreterArgument(text, mode) {
 function interpreterBodies(command) {
     if (typeof command !== 'string' || command === '') return [];
     const scoped = command.length > MAX_SCAN_CHARS ? command.slice(0, MAX_SCAN_CHARS) : command;
-    const { quoted, comments } = scanStructure(scoped);
+    // Heredoc and here-string bodies are file contents, not commands — the same
+    // call `prepare()` makes. Without this, writing a script that contains
+    // `bash -c "sleep 300"` was refused as a five-minute sleep.
+    const masked = dropHeredocs(dropHereStrings(scoped));
+    const { quoted, comments } = scanStructure(masked);
     const quotedAt = rangeCursor(quoted);
     const commentAt = rangeCursor(comments);
     const out = [];
     const pattern = new RegExp(INTERPRETER_CALL.source, INTERPRETER_CALL.flags);
+    // The verdict for one quoted passage is cached: every word inside it asks the
+    // same question, and re-slicing a 64 KiB passage per word was quadratic.
+    let checkedQuote = null;
+    let quoteAllows = false;
+    // Total argument text one passage may add up: a line full of real calls must
+    // not each copy its own 8 KiB.
+    let argBudget = MAX_NEST_CHARS;
     let match;
-    while ((match = pattern.exec(scoped)) !== null) {
+    while ((match = pattern.exec(masked)) !== null) {
         // Restart just past the interpreter word, so the rest of the line is
-        // still searched for another call; the argument text was captured whole.
+        // still searched for another call; the argument text is read below.
         pattern.lastIndex = match.index + match[1].length;
         if (commentAt(match.index) !== null) continue;
         const quote = quotedAt(match.index);
-        if (quote !== null && !isExecutablePath(scoped, quote)) continue;
-        const lead = match.index === 0 ? '' : scoped[match.index - 1];
+        if (quote !== null) {
+            if (quote !== checkedQuote) {
+                checkedQuote = quote;
+                quoteAllows = isExecutablePath(masked, quote);
+            }
+            if (!quoteAllows) continue;
+        }
+        const lead = match.index === 0 ? '' : masked[match.index - 1];
         if (lead !== '' && !INTERPRETER_LEAD.test(lead)) continue;
+        // Every one of these interpreters takes its command from a flag, and the
+        // flag comes first: `-c`, `-e`, `-Command`, `/c`. A word followed by
+        // something else is an argument or a name, and reading its line would
+        // only copy text that cannot be a call.
+        let cursor = match.index + match[0].length;
+        while (cursor < masked.length && /\s/u.test(masked[cursor])) cursor += 1;
+        if (masked[cursor] !== '-' && masked[cursor] !== '/') continue;
+        if (argBudget <= 0) break;
         const name = match[1].toLowerCase();
-        const from = match.index + match[0].length;
-        const lineEnd = scoped.indexOf('\n', from);
-        const args = scoped.slice(from, Math.min(lineEnd < 0 ? scoped.length : lineEnd, from + MAX_ARG_CHARS));
+        const lineEnd = masked.indexOf('\n', cursor);
+        const args = masked.slice(cursor, Math.min(lineEnd < 0 ? masked.length : lineEnd, cursor + MAX_ARG_CHARS));
+        argBudget -= args.length;
         if (name === 'pwsh' || name === 'powershell') {
             const flag = /(?:^|\s)-(?:command|c)(?=\s|$)/iu.exec(args);
             if (flag === null) continue;
