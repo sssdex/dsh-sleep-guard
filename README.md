@@ -13,14 +13,14 @@ The agent cannot act while a foreground command is running. `sleep 300`, `tail -
 | `sleep` | 20 seconds or more, including `20s`, `2m`, `1h`, `1d` suffixes and absolute paths such as `/usr/bin/sleep` |
 | `Start-Sleep` | 20 seconds or more, in the flag form (`-Seconds 60`, `-Milliseconds:30000`, abbreviable to `-s` / `-m`) and the positional form (`Start-Sleep 60`, `Sleep 60`) |
 | `tail` | `-f`, `-F`, `--follow`, `--follow=name` |
-| `ping`, `ping6` | runs until interrupted: on MSYS/Linux any call without `-c N`, on Windows only `-t`. A bare Windows `ping host` sends four echoes and returns in about 3 s, so it is allowed; `-h`, `--help`, `-V`, and `--version` print and return everywhere |
+| `ping`, `ping6` | runs until interrupted: on MSYS/Linux any call without `-c N`, on Windows only `-t`. A bare Windows `ping host` sends four echoes and returns in about 3 s, so it is allowed; a count is a bound but not a short one, so `ping -n 600` — one echo a second for ten minutes — is refused, while `-n 4` is not; `-h`, `--help`, `-V`, and `--version` print and return everywhere |
 | `watch` | always, except `--version` / `--help` |
 | `journalctl` | `-f`, `--follow` |
 | `docker logs`, `docker compose logs`, `docker-compose logs`, `kubectl logs` | `-f`, `--follow`; compose global options (`-f box.yml`, `-p proj`) do not shift the verb out of view |
 | `vite` | except `build` and `optimize`, which exit |
 | `nodemon`, `webpack serve` | always, except `--version` / `--help` |
 | `npm`/`pnpm`/`yarn`/`bun` `start`, `dev`, `serve`, `watch`, `run <one of those>` | always |
-| `Start-Process -Wait`, `Wait-Process`, `Wait-Job`, `$p.WaitForExit()` | with no `-Timeout` / timeout argument; a bounded form (`-Timeout 60`, `WaitForExit(30000)`) is allowed |
+| `Start-Process -Wait`, `Wait-Process`, `Wait-Job`, `$p.WaitForExit()` | with no `-Timeout` / timeout argument, or with one that names 20 seconds or more (`Wait-Process -Timeout 600`, `WaitForExit(600000)`); a short bound (`-Timeout 5`, `WaitForExit(5000)`) is allowed |
 | `job_output` | `wait: true` with `timeout_ms` above the wait bound (5 minutes by default) |
 | `wait_agent` | `timeout_ms` above the wait bound (5 minutes by default) |
 | a `for`/`while`/`until` loop | whose body or condition reaches a `sleep`, when the loop as a whole holds the turn for 20 seconds or more; a `while true`/`while :` is refused whatever its body does, and a backgrounded `sleep` joined by a `wait` counts as foreground — at the top level too, so `sleep 300 & wait` is refused while `sleep 300 &` is not |
@@ -153,6 +153,19 @@ A `for`/`while`/`until` loop **is** covered, because its delay is spelled out in
 Two further bounds apply, both failing open. A command longer than 64 KiB is analyzed only up to that cut, since real calls average a few hundred characters and scanning a megabyte costs milliseconds per tool call. A heredoc with no terminator swallows the lines after it in real shells too, so `echo hi << x` followed by `sleep 300` is allowed: bash treats the sleep as file content. The loop pass reads at most 64 loop heads and needs a `done` to be present at all, so a generated blob of unbalanced heads is left unanalysed rather than scanned to the last byte.
 
 `tail -f --pid=N` is refused on purpose: it ends only when the watched process exits, which may be never or an hour from now.
+
+## 本 fork 的补丁（1.12.1）
+
+保留上游全部规则与测试，只补等待判定的缺口。`node test/test.mjs` 现在 559 例全绿；原有 495 例中有 3 例按 P1-4 的规则改判为拒绝（见下），其余原样通过。
+
+| 编号 | 缺口 | 改动 |
+| --- | --- | --- |
+| P0-1 | PowerShell 的 `for(…) { Start-Sleep 8 }` 不乘算，327 秒的轮询被放行 | `src/rules/delay.js` 新增 `powerShellLoopReason`：读 `for` / `while` / `foreach` / `do…while` / `1..N \| ForEach-Object` 的花括号体，把 `Start-Sleep` 求和后乘迭代数；`while ($true)` / `for (;;)` 直接拒绝；`Start-Job { … }` 内的循环按后台放行 |
+| P1-4 | `-Timeout` / `WaitForExit(N)` / `ping -n N` 只看有没有值，不看值多大 | 数值与阈值比较：`Wait-Process -Timeout 600`、`WaitForExit(600000)`、`ping -n 600` 现在拒绝；`-Timeout 5` / `WaitForExit(5000)` / `ping -n 4` 仍放行。因此原测试里 `Wait-Process -Timeout 60`、`Wait-Process -Timeout:30`、`$proc.WaitForExit(30000)` 三例改为拒绝 |
+| P1-5 | 引号里的解释器命令完全隐身 | `index.js` 在 `prepare()` 之前抽取 `pwsh -Command` / `cmd /c` / `bash -c` / `node -e` / `python -c` 的内层文本并递归判定（深度 2、总长 64 KiB）；`node -e` 另读 `setTimeout(…, N)`，`python -c` 另读 `time.sleep(N)` 与 `while True:`；只跟随引号外的解释器调用，`git commit -m "bash -c 'sleep 300'"` 仍是文本 |
+| P0-3 | `wait_agent` 的拒绝文案教模型去读 job、或用更小的 timeout 重试 | `wait_agent` 的拒绝改为「结束回合，子代理完成通知会开下一轮；不要用更小的 timeout 重试」，不再提 `job_output({ wait: false })` |
+
+`timeout /t 300`（Windows 暂停）与 `timeout 300 cmd`（POSIX 上限）也按秒数判定。
 
 ## Test
 

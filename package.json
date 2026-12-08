@@ -1,6 +1,6 @@
 {
   "name": "dsh-sleep-guard",
-  "version": "1.12.0",
+  "version": "1.12.1",
   "description": "Refuses calls that would hold the whole turn — foreground waits, polling loops, repeated checks, long blocking waits and interactive commands — and states the rule up front so it rarely has to.",
   "type": "module",
   "main": "index.js",

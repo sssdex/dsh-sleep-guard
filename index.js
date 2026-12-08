@@ -27,7 +27,7 @@ import { MAX_SCAN_CHARS, dropHereStrings, dropHeredocs, stripQuoted, dropRedirec
 import { commandOf, hasArg } from './src/parse.js';
 import { formatSeconds } from './src/format.js';
 import { FOLLOW, SHORT_CIRCUIT, KINDS, verdict } from './src/rules/shared.js';
-import { sleepSeconds, pingBounded, unboundedProcessWait, WAIT_FOR_EXIT, devServerReason, START_SLEEP, loopReason } from './src/rules/delay.js';
+import { sleepSeconds, pingBounded, pingCountSeconds, processWaitReason, waitForExitReason, timeoutSeconds, devServerReason, START_SLEEP, loopReason, powerShellLoopReason } from './src/rules/delay.js';
 import { interactiveReason } from './src/rules/interactive.js';
 import { waitReason } from './src/rules/wait.js';
 
@@ -280,6 +280,222 @@ function prepare(command) {
 }
 
 /**
+ * Most interpreter layers read: the outer command, the string it runs, and the
+ * string that one runs. Deeper nesting is generated text, not a command.
+ */
+const MAX_NEST_DEPTH = 2;
+
+/** Total characters of nested command text analyzed per top-level call. */
+const MAX_NEST_CHARS = 65536;
+
+/**
+ * An interpreter invocation whose command argument is another command line.
+ *
+ * `pwsh -Command "Start-Sleep -Seconds 300"` reaches the guard as one command
+ * whose quoted argument is removed before the rules read it, so the delay was
+ * invisible; `node -e` appeared 207 times in the sessions this guard was tuned
+ * against. Only known interpreters are followed, so `echo "sleep 300"` is still
+ * an echo of nine characters.
+ *
+ * The word has to start at a separator, whitespace or a path separator; that is
+ * what keeps `push.sh` from reading as `sh`.
+ */
+const INTERPRETER_CALL = /\b(pwsh|powershell|cmd|bash|sh|node|python3?|py)(?:\.exe)?\s+([^\n]*)/giu;
+
+/** The character that may precede an interpreter word. */
+const INTERPRETER_LEAD = /[\s;&|()"'`\\/]/u;
+
+/**
+ * Character ranges the command passes through as a quoted string.
+ *
+ * An interpreter is followed only when its own word is outside a quote: a commit
+ * message that quotes `bash -c 'sleep 300'` is text, not a call. A quote opens
+ * only when a matching one follows, the same rule `stripQuoted` uses.
+ *
+ * @param {string} command
+ * @returns {[number, number][]} start and end index of each quoted passage.
+ */
+function quotedRanges(command) {
+    const ranges = [];
+    let i = 0;
+    while (i < command.length) {
+        const char = command[i];
+        if (char !== '"' && char !== "'") {
+            i += 1;
+            continue;
+        }
+        const closing = command.indexOf(char, i + 1);
+        if (closing < 0) {
+            i += 1;
+            continue;
+        }
+        ranges.push([i, closing]);
+        i = closing + 1;
+    }
+    return ranges;
+}
+
+/**
+ * The argument a `-c`-style flag passes, read as a quoted string or as words.
+ *
+ * @param {string} text - the text after the flag.
+ * @param {'next' | 'rest'} mode - whether the flag takes one word or the rest.
+ * @returns {string | null}
+ */
+function interpreterArgument(text, mode) {
+    const rest = text.replace(/^\s+/u, '');
+    if (rest === '') return null;
+    const quote = rest[0];
+    if (quote === '"' || quote === "'") {
+        let out = '';
+        let i = 1;
+        while (i < rest.length) {
+            const char = rest[i];
+            if (char === '\\' && quote === '"') {
+                out += rest[i + 1] ?? '';
+                i += 2;
+                continue;
+            }
+            if (char === quote) {
+                // PowerShell escapes a quote inside a single-quoted string by
+                // doubling it.
+                if (quote === "'" && rest[i + 1] === "'") {
+                    out += "'";
+                    i += 2;
+                    continue;
+                }
+                return out;
+            }
+            out += char;
+            i += 1;
+        }
+        return out;
+    }
+    if (mode === 'rest') return rest;
+    const word = /^[^\s]+/u.exec(rest);
+    return word === null ? null : word[0];
+}
+
+/**
+ * Every command line an interpreter is asked to run inside `command`.
+ *
+ * @param {string} command - the raw command.
+ * @returns {{ inner: string, program: string | null }[]} the inner text, and the
+ *   language when the interpreter runs a program rather than a command line.
+ */
+function interpreterBodies(command) {
+    if (typeof command !== 'string' || command === '') return [];
+    const out = [];
+    const quoted = quotedRanges(command);
+    const inQuotes = (index) => quoted.some(([start, end]) => index > start && index <= end);
+    for (const match of command.matchAll(INTERPRETER_CALL)) {
+        if (inQuotes(match.index)) continue;
+        const lead = match.index === 0 ? '' : command[match.index - 1];
+        if (lead !== '' && !INTERPRETER_LEAD.test(lead)) continue;
+        const name = match[1].toLowerCase();
+        const args = match[2] ?? '';
+        if (name === 'pwsh' || name === 'powershell') {
+            const flag = /(?:^|\s)-(?:command|c)(?=\s|$)/iu.exec(args);
+            if (flag === null) continue;
+            const inner = interpreterArgument(args.slice(flag.index + flag[0].length), 'rest');
+            if (inner !== null) out.push({ inner, program: null });
+            continue;
+        }
+        if (name === 'cmd') {
+            const flag = /^\s*\/c(?=\s|$)/iu.exec(args);
+            if (flag === null) continue;
+            const inner = interpreterArgument(args.slice(flag[0].length), 'rest');
+            if (inner !== null) out.push({ inner, program: null });
+            continue;
+        }
+        if (name === 'bash' || name === 'sh') {
+            const flag = /(?:^|\s)-[a-z]*c(?=\s|$)/iu.exec(args);
+            if (flag === null) continue;
+            const inner = interpreterArgument(args.slice(flag.index + flag[0].length), 'next');
+            if (inner !== null) out.push({ inner, program: null });
+            continue;
+        }
+        if (name === 'node') {
+            const flag = /(?:^|\s)(?:-e|--eval)(?=\s|$)/iu.exec(args);
+            if (flag === null) continue;
+            const inner = interpreterArgument(args.slice(flag.index + flag[0].length), 'next');
+            if (inner !== null) out.push({ inner, program: 'js' });
+            continue;
+        }
+        // python / python3 / py
+        const flag = /(?:^|\s)-c(?=\s|$)/iu.exec(args);
+        if (flag === null) continue;
+        const inner = interpreterArgument(args.slice(flag.index + flag[0].length), 'next');
+        if (inner !== null) out.push({ inner, program: 'python' });
+    }
+    return out;
+}
+
+/**
+ * The reason a program passed to `node -e` / `python -c` sleeps on purpose.
+ *
+ * The shell rules look for command words, and a program has none. Only literal
+ * delays are read: a `setTimeout` with a fixed millisecond argument, a
+ * `time.sleep(seconds)`, and the two infinite-loop idioms. Everything else is
+ * left alone, which is the same fail-open direction every other rule takes.
+ */
+function programReason(text, program, minSeconds) {
+    if (program === 'js') {
+        for (const match of text.matchAll(/setTimeout\s*\([\s\S]{0,120}?,\s*(\d+)\s*\)/giu)) {
+            const seconds = Number(match[1]) / 1000;
+            if (seconds >= minSeconds) return verdict(KINDS.SLEEP, `a ${formatSeconds(seconds)} setTimeout in a node -e program`);
+        }
+        if (/\bwhile\s*\(\s*(?:true|1)\s*\)/iu.test(text)) return verdict(KINDS.LOOP, 'a `while (true)` loop in a node program that never returns');
+        return null;
+    }
+    if (program === 'python') {
+        for (const match of text.matchAll(/time\.sleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)/giu)) {
+            const seconds = Number(match[1]);
+            if (seconds >= minSeconds) return verdict(KINDS.SLEEP, `a ${formatSeconds(seconds)} time.sleep in a python program`);
+        }
+        if (/\bwhile\s+True\s*:/iu.test(text)) return verdict(KINDS.LOOP, 'a `while True:` loop in a python program that never returns');
+        return null;
+    }
+    return null;
+}
+
+/** Findings for one command and every command nested inside it. */
+function analyzeDeep(command, minSeconds, platform) {
+    const state = {
+        minSeconds,
+        platform,
+        depth: 0,
+        budget: MAX_NEST_CHARS,
+        interactive: null,
+        blocking: null,
+    };
+    analyzeText(command, state);
+    return state;
+}
+
+/** Reads one layer, then the command lines it runs through an interpreter. */
+function analyzeText(command, state) {
+    const text = prepare(command);
+    if (text !== null) {
+        if (state.interactive === null) state.interactive = interactiveIn(text);
+        if (state.blocking === null) state.blocking = blockingIn(text, state.minSeconds, state.platform);
+    }
+    if (state.depth >= MAX_NEST_DEPTH) return;
+    for (const { inner, program } of interpreterBodies(command)) {
+        if (state.budget <= 0) return;
+        state.budget -= inner.length;
+        if (state.blocking === null && program !== null) {
+            const prepared = prepare(inner);
+            state.blocking = prepared === null ? null : programReason(prepared, program, state.minSeconds);
+        }
+        state.depth += 1;
+        analyzeText(inner, state);
+        state.depth -= 1;
+        if (state.blocking !== null && state.interactive !== null) return;
+    }
+}
+
+/**
  * Find the reason a command waits for a person, if any.
  *
  * Split from `findBlocking` because the two classes are exempted differently:
@@ -294,8 +510,7 @@ function prepare(command) {
  * @returns {string | null} a prefixed reason, or null when nothing prompts.
  */
 export function findInteractive(command) {
-    const text = prepare(command);
-    const found = text === null ? null : interactiveIn(text);
+    const found = analyzeDeep(command, MIN_SECONDS, process.platform).interactive;
     return found === null ? null : found.reason;
 }
 
@@ -318,8 +533,7 @@ function interactiveIn(text) {
  * @returns {string | null} a human-readable reason, or null when nothing blocks.
  */
 export function findBlocking(command, minSeconds = MIN_SECONDS, platform = process.platform) {
-    const text = prepare(command);
-    const found = text === null ? null : blockingIn(text, minSeconds, platform);
+    const found = analyzeDeep(command, minSeconds, platform).blocking;
     return found === null ? null : found.reason;
 }
 
@@ -334,12 +548,18 @@ function blockingIn(text, minSeconds, platform = process.platform) {
     }
 
     // A method call, not a command word, so no segment sees it: `$p.WaitForExit()`
-    // waits as long as the process runs.
-    if (WAIT_FOR_EXIT.test(text)) return verdict(KINDS.PROCESS, 'a `WaitForExit()` call with no timeout that lasts as long as the process does');
+    // waits as long as the process runs, and `WaitForExit(600000)` for ten minutes.
+    const exited = waitForExitReason(text, minSeconds);
+    if (exited !== null) return exited;
 
     // A loop hides its delay from the per-segment check, so it is matched first.
     const loop = loopReason(text, minSeconds);
     if (loop !== null) return loop;
+
+    // The same holds for a PowerShell loop, whose body is a brace block rather
+    // than a `do … done` pair.
+    const psLoop = powerShellLoopReason(text, minSeconds);
+    if (psLoop !== null) return psLoop;
 
     // `cmd &` returns immediately — unless a later `wait` joins it back into the
     // foreground, which makes `sleep 300 & wait` block for the full 300 s. Only a
@@ -362,6 +582,14 @@ function blockingIn(text, minSeconds, platform = process.platform) {
             continue;
         }
 
+        // `timeout` names a pause on Windows (`/t 300`) and a ceiling on POSIX
+        // (`timeout 300 cmd`); both hold the foreground for the duration stated.
+        if (word === 'timeout') {
+            const seconds = timeoutSeconds(args);
+            if (seconds !== null && seconds >= minSeconds) return verdict(KINDS.SLEEP, `a ${formatSeconds(seconds)} foreground timeout`);
+            continue;
+        }
+
         // `tail -f` / `-F` / `--follow` never returns on its own.
         if (word === 'tail' && hasArg(args, FOLLOW)) {
             return verdict(KINDS.FOLLOW, 'a following `tail` that never returns');
@@ -373,10 +601,12 @@ function blockingIn(text, minSeconds, platform = process.platform) {
             return verdict(KINDS.WATCH, 'a `watch` loop that never returns');
         }
 
-        // `ping` without a bound runs until interrupted. What counts as a bound
-        // differs per platform, so the rule lives in pingBounded().
-        if ((word === 'ping' || word === 'ping6') && !pingBounded(args, platform)) {
-            return verdict(KINDS.PING, 'a `ping` without a count that never returns');
+        // `ping` without a bound runs until interrupted, and `ping -n 600` is a
+        // bound that still costs ten minutes: the count is read, not just the flag.
+        if (word === 'ping' || word === 'ping6') {
+            if (!pingBounded(args, platform)) return verdict(KINDS.PING, 'a `ping` without a count that never returns');
+            const packets = pingCountSeconds(args);
+            if (packets !== null && packets >= minSeconds) return verdict(KINDS.PING, `a ping sending ${packets} packets, about ${formatSeconds(packets)}`);
         }
 
         // Follow-mode log readers. `-f` only means follow after a `logs` verb:
@@ -400,10 +630,10 @@ function blockingIn(text, minSeconds, platform = process.platform) {
         if (server !== null) return server;
 
         // A process wait with no ceiling holds the turn for as long as the
-        // process runs, which can be forever.
-        if (unboundedProcessWait(word, args)) {
-            return verdict(KINDS.PROCESS, 'a `Start-Process -Wait`/`Wait-Process` with no timeout that lasts as long as the process does');
-        }
+        // process runs, which can be forever; a ceiling longer than a step is
+        // refused as well.
+        const processWait = processWaitReason(word, args, minSeconds);
+        if (processWait !== null) return processWait;
     }
     return null;
 }
@@ -622,9 +852,17 @@ export function apply(ctx, config) {
             const waiting = waitReason(toolName, args, maxWaitMs);
             if (waiting !== null) {
                 note(waiting.reason);
-                return `Refusing ${waiting.reason}: it would hold the whole turn. `
-                    + `Pass a timeout_ms of ${maxWaitMs} or less, or read the job with `
-                    + `job_output({ wait: false }) between steps and decide again.${countTail(exec)}`;
+                // `wait_agent` has no job to read: its completion arrives as a
+                // notice that opens the next turn. Telling the model to "read the
+                // job" here sent it to `job_output` with an id that is not a job,
+                // and telling it to retry with a shorter timeout taught it to
+                // split one wait into N - both directions were wrong.
+                const advice = toolName === 'wait_agent'
+                    ? 'End the turn; the subagent completion notice opens the next one. '
+                        + 'Do not retry with a smaller timeout.'
+                    : `Pass a timeout_ms of ${maxWaitMs} or less, or read the job with `
+                        + '`job_output({ wait: false })` between steps and decide again.';
+                return `Refusing ${waiting.reason}: it would hold the whole turn. ${advice}${countTail(exec)}`;
             }
             if (!shellTools.has(toolName)) return undefined;
             // File contents are not part of this call; do not read or guess them.
@@ -637,14 +875,14 @@ export function apply(ctx, config) {
             // Two classes, exempted differently. A delay is excused by
             // `run_in_background`, because the job returns at once. A command that
             // waits for a person is not: a background job has no stdin, so it
-            // hangs, never settles, and never notifies. The text is prepared
-            // once and read by both finders.
-            const text = prepare(command);
-            const interactive = text === null ? null : interactiveIn(text);
+            // hangs, never settles, and never notifies. Both text layers are read
+            // once, including the command an interpreter is asked to run.
+            const findings = typeof command === 'string' ? analyzeDeep(command, minSeconds, process.platform) : null;
+            const interactive = findings === null ? null : findings.interactive;
             const backgrounded = args.run_in_background === true;
             const blocking = interactive !== null
                 ? interactive
-                : (backgrounded || text === null ? null : blockingIn(text, minSeconds));
+                : (backgrounded || findings === null ? null : findings.blocking);
             if (blocking !== null) {
                 note(blocking.reason);
                 const consequence = interactive !== null

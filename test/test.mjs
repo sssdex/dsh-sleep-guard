@@ -216,10 +216,20 @@ const DETECT = [
     ['procwait', 'Wait-Job $job', 'BLOCK'],
     ['procwait', '$p.WaitForExit()', 'BLOCK'],
     ['procwait', 'cd src; dotnet build x.csproj; $p = Start-Process app -Wait; Get-Content log', 'BLOCK'],
-    // Bounded forms end on their own.
-    ['procwait', 'Wait-Process -Id $p.Id -Timeout 60', 'ALLOW'],
-    ['procwait', 'Wait-Process -Timeout:30', 'ALLOW'],
-    ['procwait', '$proc.WaitForExit(30000)', 'ALLOW'],
+    // Bounded forms end on their own — but only if the bound is short. The flag
+    // alone is not a bound: `-Timeout 600` is ten minutes of a frozen turn, the
+    // same hold as `sleep 600`, so the value is compared with the threshold and
+    // the three cases below changed from ALLOW when that rule landed (P1-4).
+    ['procwait', 'Wait-Process -Id $p.Id -Timeout 60', 'BLOCK'],
+    ['procwait', 'Wait-Process -Timeout:30', 'BLOCK'],
+    ['procwait', '$proc.WaitForExit(30000)', 'BLOCK'],
+    ['procwait', 'Wait-Process -Timeout 600', 'BLOCK'],
+    ['procwait', '$p.WaitForExit(600000)', 'BLOCK'],
+    ['procwait', 'Start-Process x -Wait -Timeout:600', 'BLOCK'],
+    ['procwait', 'Wait-Process -Timeout 5', 'ALLOW'],
+    ['procwait', '$proc.WaitForExit(5000)', 'ALLOW'],
+    // A timeout held in a variable is not evaluated: fail open, as with `sleep $t`.
+    ['procwait', '$proc.WaitForExit($ms)', 'ALLOW'],
     ['procwait', 'Start-Process x -NoNewWindow -PassThru', 'ALLOW'],
     // Comments, quoted text and word prefixes are not the cmdlet.
     ['procwait', '# Wait-Process waits forever', 'ALLOW'],
@@ -262,6 +272,22 @@ const DETECT = [
     ['ping', 'ping --help', 'ALLOW', 'win32'],
     ['ping', 'ping -V', 'ALLOW', 'win32'],
     ['ping', 'ping --version', 'ALLOW', 'linux'],
+    // A count bounds the run but does not make it short: one echo a second, so
+    // `ping -n 600` is ten minutes of foreground. The number is read (P1-4).
+    ['ping', 'ping -n 600 127.0.0.1', 'BLOCK', 'win32'],
+    ['ping', 'ping -c 600 example.com', 'BLOCK', 'linux'],
+    ['ping', 'ping -n 20 127.0.0.1', 'BLOCK', 'win32'],
+    ['ping', 'ping -n 19 127.0.0.1', 'ALLOW', 'win32'],
+
+    // --- `timeout`: a Windows pause and a POSIX ceiling, both measured ---
+    // `timeout /t 300` sleeps for five minutes; `timeout 300 cmd` holds the
+    // foreground for up to five minutes. Both were read as "bounded" before.
+    ['timeout', 'timeout /t 300', 'BLOCK'],
+    ['timeout', 'timeout /t:300 /nobreak', 'BLOCK'],
+    ['timeout', 'timeout /t 5', 'ALLOW'],
+    ['timeout', 'timeout 300 npm test', 'BLOCK'],
+    ['timeout', 'timeout 10 curl -s x', 'ALLOW'],
+    ['timeout', 'timeout --help', 'ALLOW'],
 
     // --- follow-mode log readers ---
     ['logs', 'journalctl -f', 'BLOCK'],
@@ -361,6 +387,40 @@ const DETECT = [
     ['quoting', 'git commit -m "sleep 300 fix"', 'ALLOW'],
     ['quoting', 'grep "npm start" package.json', 'ALLOW'],
 
+    // --- a command line an interpreter is asked to run ---
+    // The quoted argument is removed before the rules read the command, so
+    // `pwsh -Command "Start-Sleep -Seconds 300"` was an interpreter call with no
+    // delay in it. The inner text is read as its own command line (P1-5).
+    ['interpreter', 'pwsh -Command "Start-Sleep -Seconds 300"', 'BLOCK'],
+    ['interpreter', 'pwsh -Command "sleep 300"', 'BLOCK'],
+    ['interpreter', 'powershell -NoProfile -Command "Start-Sleep -Seconds 300"', 'BLOCK'],
+    ['interpreter', 'cmd /c timeout /t 300', 'BLOCK'],
+    ['interpreter', 'cmd.exe /c "timeout /t 300"', 'BLOCK'],
+    ['interpreter', 'bash -c "sleep 300"', 'BLOCK'],
+    ['interpreter', 'bash -lc "sleep 300"', 'BLOCK'],
+    ['interpreter', "sh -c 'sleep 300'", 'BLOCK'],
+    ['interpreter', 'node -e "setTimeout(()=>{},300000)"', 'BLOCK'],
+    ['interpreter', 'node --eval "setTimeout(()=>{}, 300000)"', 'BLOCK'],
+    ['interpreter', 'node -e "await new Promise(r => setTimeout(r, 590000))"', 'BLOCK'],
+    ['interpreter', 'python -c "import time; time.sleep(300)"', 'BLOCK'],
+    ['interpreter', 'python3 -c "import time; time.sleep(30)"', 'BLOCK'],
+    ['interpreter', 'node -e "while(true){ }"', 'BLOCK'],
+    ['interpreter', 'python -c "while True: pass"', 'BLOCK'],
+    // Ordinary programs, short sleeps, and text that merely looks like a call.
+    ['interpreter', 'node -e "console.log(1)"', 'ALLOW'],
+    ['interpreter', 'node -e "setTimeout(()=>{}, 5000)"', 'ALLOW'],
+    ['interpreter', 'python -c "print(1)"', 'ALLOW'],
+    ['interpreter', 'python -c "import time; time.sleep(5)"', 'ALLOW'],
+    ['interpreter', 'pwsh -Command "Get-Date"', 'ALLOW'],
+    ['interpreter', 'bash -c "ls -la"', 'ALLOW'],
+    ['interpreter', 'cmd /c dir', 'ALLOW'],
+    // `-c` is only a command flag on an interpreter, and only when the word is
+    // not inside a quote: a commit message is text.
+    ['interpreter', 'python -m pytest', 'ALLOW'],
+    ['interpreter', 'node script.mjs', 'ALLOW'],
+    ['interpreter', 'git commit -m "bash -c \'sleep 300\'"', 'ALLOW'],
+    ['interpreter', 'grep -c "sleep 300" notes.txt', 'ALLOW'],
+
     // --- an unpaired apostrophe must not swallow the rest of the line ---
     ['quoting', "echo it's && sleep 300", 'BLOCK'],
     ['quoting', "git commit -m don't care; sleep 300", 'BLOCK'],
@@ -455,6 +515,34 @@ const DETECT = [
     // on the same line is commented out too.
     ['loop', 'echo hi # note; sleep 300', 'ALLOW'],
     ['loop', 'echo hi\nsleep 300', 'BLOCK'],
+
+    // --- PowerShell brace loops ---
+    // The POSIX pass only reads `for … do … done`. The brace form agents write
+    // was invisible: one 8-second pass is under the threshold, so a 40-pass
+    // poller (327 s in the session that prompted this) ran to completion.
+    ['psloop', 'for($i=0;$i -lt 40;$i++){\n  Start-Sleep -Seconds 8\n  $st=Invoke-WebRequest "http://127.0.0.1:3644/x" -TimeoutSec 40\n  if($st){ break }\n}', 'BLOCK'],
+    ['psloop', 'for($i=0;$i -lt 3;$i++){ Start-Sleep -Seconds 10 }', 'BLOCK'],
+    ['psloop', 'for($i=0;$i -lt 3;$i++){ Get-Date }', 'ALLOW'],
+    ['psloop', 'for($i=0;$i -le 2;$i++){ Start-Sleep 10 }', 'BLOCK'],
+    ['psloop', 'for($i=0;$i -lt 40;$i++){ Start-Sleep -Seconds 1 }', 'BLOCK'],
+    ['psloop', 'for($i=0;$i -lt 2;$i++){ Start-Sleep -Seconds 1 }', 'ALLOW'],
+    ['psloop', 'while($true){ Start-Sleep -Seconds 1 }', 'BLOCK'],
+    ['psloop', 'while ($true) { Get-Date }', 'BLOCK'],
+    ['psloop', 'for(;;){ Start-Sleep 1 }', 'BLOCK'],
+    ['psloop', 'while($i -lt 3){ Start-Sleep -Seconds 30; $i++ }', 'BLOCK'],
+    ['psloop', '1..60 | ForEach-Object { Start-Sleep -Seconds 10 }', 'BLOCK'],
+    ['psloop', '1..3 | % { Start-Sleep -Seconds 10 }', 'BLOCK'],
+    ['psloop', 'foreach($x in 1..3){ Start-Sleep -Seconds 10 }', 'BLOCK'],
+    ['psloop', 'foreach($x in @("a","b")){ Write-Host $x }', 'ALLOW'],
+    ['psloop', 'do { Start-Sleep -Seconds 10 } while ($i -lt 3)', 'BLOCK'],
+    ['psloop', 'do { Start-Sleep 30 } while ($true)', 'BLOCK'],
+    // A detached script block does not hold the turn.
+    ['psloop', 'Start-Job { for($i=0;$i -lt 40;$i++){ Start-Sleep 8 } }', 'ALLOW'],
+    ['psloop', 'Start-ThreadJob { while($true){ Start-Sleep 1 } }', 'ALLOW'],
+    // No `Start-Sleep` in the body: a loop over files still returns.
+    ['psloop', 'foreach($f in Get-ChildItem *.txt){ Get-Content $f }', 'ALLOW'],
+    // A quoted body is a string, not a loop (the quoted text is removed first).
+    ['psloop', 'Write-Host "for($i=0;$i -lt 40;$i++){ Start-Sleep 8 }"', 'ALLOW'],
 
     // --- a backgrounded command a later `wait` joins back into the foreground ---
     ['loop', 'sleep 300 & wait', 'BLOCK'],
@@ -966,6 +1054,26 @@ for (const [category, config, exec, expected] of CONFIG) {
     const waitOk = typeof waitDenial === 'string' && /timeout_ms of 300000 or less/.test(waitDenial);
     bump('guidance', waitOk);
     if (!waitOk) failures.push({ category: 'guidance', command: 'wait tool keeps its own advice', expected: 'ceiling advice', actual: String(waitDenial), detail: '' });
+
+    // `wait_agent` has no job to read: its fix is to end the turn and let the
+    // completion notice reopen it. Offering `job_output({ wait: false })` sent
+    // the model to a tool that takes a job id, and "retry with a smaller
+    // timeout" taught it to split one wait into N (P0-3).
+    const forAgent = mountGuard({ maxWaitMs: 60000 });
+    const agentDenial = forAgent({ name: 'wait_agent', arguments: { timeout_ms: 600000 } });
+    const agentOk = typeof agentDenial === 'string'
+        && /End the turn; the subagent completion notice opens the next one\./.test(agentDenial)
+        && /Do not retry with a smaller timeout\./.test(agentDenial)
+        && !/job_output/.test(agentDenial);
+    bump('guidance', agentOk);
+    if (!agentOk) failures.push({ category: 'guidance', command: 'wait_agent advice names the completion notice', expected: 'no job_output, no retry hint', actual: String(agentDenial), detail: '' });
+
+    // A default 30 s `wait_agent` is under the single-call ceiling: refusing it
+    // would refuse the host's own default (P0-3).
+    const defaultAgent = mountGuard({ maxWaitMs: 60000 })({ name: 'wait_agent', arguments: {} });
+    const defaultAgentOk = defaultAgent === undefined;
+    bump('guidance', defaultAgentOk);
+    if (!defaultAgentOk) failures.push({ category: 'guidance', command: 'default wait_agent is allowed', expected: 'ALLOW', actual: String(defaultAgent), detail: '' });
 
     // Guidance is keyed on the verdict's kind, not on words in the sentence it
     // produced. Every kind must reach a branch of its own — a kind falling

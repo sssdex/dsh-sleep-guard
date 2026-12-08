@@ -12,11 +12,14 @@ export {
     toSeconds,
     sleepSeconds,
     pingBounded,
-    unboundedProcessWait,
-    WAIT_FOR_EXIT,
+    pingCountSeconds,
+    processWaitReason,
+    waitForExitReason,
+    timeoutSeconds,
     devServerReason,
     START_SLEEP,
     loopReason,
+    powerShellLoopReason,
 };
 
 const UNIT_SECONDS = Object.freeze({ '': 1, s: 1, m: 60, h: 3600, d: 86400 });
@@ -69,23 +72,30 @@ function sleepSeconds(args) {
 const PING_COUNT_FLAGS = new Set(['-c', '-n', '--count']);
 
 /**
- * Whether a `ping` invocation carries a packet count.
+ * The packet count a `ping` invocation states, or null when it states none.
  *
  * Windows spells the count `-n 4`; MSYS/Linux spells it `-c 4`. A bare `-n`
  * with no number after it is the Linux "numeric output" flag, which does not
- * bound the run, so the value has to be checked rather than the flag alone.
+ * bound the run, so the value has to be read rather than the flag alone.
+ *
+ * The count is also a hold: `ping -n 600` sends 600 echoes a second apart, which
+ * is ten minutes of a frozen turn even though the run is "bounded". Reading the
+ * number lets the caller compare it with its own threshold.
  *
  * @param {string[]} args
- * @returns {boolean}
+ * @returns {number | null} the packet count, or null when none is stated.
  */
-function pingHasCount(args) {
+function pingCountSeconds(args) {
     for (let i = 0; i < args.length; i += 1) {
         const arg = args[i];
-        if (PING_COUNT_FLAGS.has(arg) && /^\d+$/u.test(args[i + 1] ?? '')) return true;
-        if (/^-[cn]\d+$/u.test(arg)) return true;
-        if (arg.startsWith('--count=') && /^\d+$/u.test(arg.slice('--count='.length))) return true;
+        if (PING_COUNT_FLAGS.has(arg) && /^\d+$/u.test(args[i + 1] ?? '')) return Number(args[i + 1]);
+        const joined = /^-[cn](\d+)$/u.exec(arg);
+        if (joined !== null) return Number(joined[1]);
+        if (arg.startsWith('--count=') && /^\d+$/u.test(arg.slice('--count='.length))) {
+            return Number(arg.slice('--count='.length));
+        }
     }
-    return false;
+    return null;
 }
 
 /**
@@ -107,12 +117,34 @@ function pingHasCount(args) {
  */
 function pingBounded(args, platform) {
     if (hasArg(args, [/^--?h(?:elp)?$/u, /^--version$/u, /^-V$/u, /^-\?$/u])) return true;
-    if (pingHasCount(args)) return true;
+    if (pingCountSeconds(args) !== null) return true;
     return platform === 'win32' && !args.includes('-t');
 }
 
 /**
- * Whether a process-waiting command holds the turn with no stated ceiling.
+ * The timeout a `-Timeout` argument states, in seconds, or null.
+ *
+ * PowerShell takes the value joined (`-Timeout:30`) or separate
+ * (`-Timeout 30`), and treats it as seconds. A value that is not a literal is
+ * not evaluated: the call is then judged as if it stated no ceiling, which is
+ * what the rule refuses.
+ *
+ * @param {string[]} args
+ * @returns {number | null}
+ */
+function timeoutFlagSeconds(args) {
+    for (let i = 0; i < args.length; i += 1) {
+        const joined = /^-Timeout[:=](\S+)$/iu.exec(args[i]);
+        if (joined !== null) return toSeconds(joined[1]);
+        if (/^-Timeout$/iu.test(args[i])) {
+            return /^\d+(?:\.\d+)?$/u.test(args[i + 1] ?? '') ? Number(args[i + 1]) : null;
+        }
+    }
+    return null;
+}
+
+/**
+ * The reason a process-waiting command holds the turn, if any.
  *
  * `Start-Process -Wait`, `Wait-Process` and `Wait-Job` hold the turn exactly
  * like a `sleep`, but with no duration in the text: a hung process waits
@@ -120,15 +152,18 @@ function pingBounded(args, platform) {
  * `Start-Process` as an ordinary word — the reported shape was a build
  * followed by a `-Wait` run whose output is collected at the end.
  *
- * A bounded form is allowed: `-Timeout 60` ends on its own, and so does
- * `Start-Process` without `-Wait`. `$p.WaitForExit()` is judged separately by
- * the caller, because it is a method call, not a command word.
+ * A `-Timeout` bounds the wait, but only if the number it states is short: the
+ * earlier rule read the flag alone, so `Wait-Process -Timeout 600` — ten
+ * minutes of a frozen turn — counted as bounded. The value is now compared with
+ * the same threshold as every other foreground hold.
  *
  * @param {string} word - lower-cased command word.
  * @param {string[]} args - the arguments after the command word.
- * @returns {boolean} whether the invocation waits without a ceiling.
+ * @param {number} minSeconds - shortest foreground hold worth refusing.
+ * @returns {{ kind: string, reason: string } | null} a verdict, or null when the
+ *   wait is bounded short enough.
  */
-function unboundedProcessWait(word, args) {
+function processWaitReason(word, args, minSeconds) {
     // `-Wait` alone waits; `-Wait:$false` / `-Wait:0` does not, and `-Wait:$true`
     // does. Reading the joined value keeps the two apart.
     const hasFlag = (name) => args.some((arg) => {
@@ -137,28 +172,80 @@ function unboundedProcessWait(word, args) {
         const value = match[1];
         return value === undefined || !/^(?:\$false|0|false)$/iu.test(value);
     });
-    const hasTimeout = () => {
-        for (let i = 0; i < args.length; i += 1) {
-            if (/^-Timeout(?::(\d+))?$/iu.test(args[i])) return true;
-            if (/^-Timeout$/iu.test(args[i]) && /^\d+(?:\.\d+)?$/u.test(args[i + 1] ?? '')) return true;
-        }
-        return false;
-    };
+    const seconds = timeoutFlagSeconds(args);
 
     if (word === 'start-process') {
         // `-NoNewWindow -Wait -PassThru` is the shape agents write to run a
         // program and read its exit code; without `-Wait` it returns at once.
-        return hasFlag('Wait') && !hasTimeout();
+        if (!hasFlag('Wait')) return null;
+        if (seconds === null) return verdict(KINDS.PROCESS, 'a `Start-Process -Wait` with no timeout that lasts as long as the process does');
+        if (seconds >= minSeconds) return verdict(KINDS.PROCESS, `a Start-Process -Wait bounded at ${formatSeconds(seconds)}, which still holds the turn`);
+        return null;
     }
     if (word === 'wait-process' || word === 'wait-job') {
         // `-Timeout` bounds the wait; without it the cmdlet waits forever.
-        return !hasTimeout();
+        if (seconds === null) return verdict(KINDS.PROCESS, 'a `Wait-Process`/`Wait-Job` with no timeout that waits forever');
+        if (seconds >= minSeconds) return verdict(KINDS.PROCESS, `a ${formatSeconds(seconds)} process wait`);
+        return null;
     }
-    return false;
+    return null;
 }
 
-/** An unbounded `.WaitForExit()` in a segment, as a regex over prepared text. */
-const WAIT_FOR_EXIT = /\.\s*WaitForExit\s*\(\s*\)/iu;
+/** A `.WaitForExit(…)` in a segment, as a regex over prepared text. */
+const WAIT_FOR_EXIT = /\.\s*WaitForExit\s*\(\s*([^()]{0,64})\)/giu;
+
+/**
+ * The reason a `.WaitForExit(…)` call holds the turn, if any.
+ *
+ * `WaitForExit()` with no argument waits as long as the process runs. The
+ * argument form is milliseconds, so `WaitForExit(600000)` is ten minutes — the
+ * earlier rule accepted any call that carried a number.
+ *
+ * A non-literal argument is not evaluated and is left alone, the same way a
+ * `sleep $t` is: guessing at a value the text does not state refuses work that
+ * may be perfectly short.
+ *
+ * @param {string} text - prepared command text.
+ * @param {number} minSeconds - shortest foreground hold worth refusing.
+ * @returns {{ kind: string, reason: string } | null}
+ */
+function waitForExitReason(text, minSeconds) {
+    for (const match of text.matchAll(WAIT_FOR_EXIT)) {
+        const arg = (match[1] ?? '').trim();
+        if (arg === '') return verdict(KINDS.PROCESS, 'a `WaitForExit()` call with no timeout that lasts as long as the process does');
+        if (!/^\d+(?:\.\d+)?$/u.test(arg)) continue;
+        const seconds = Number(arg) / 1000;
+        if (seconds >= minSeconds) return verdict(KINDS.PROCESS, `a WaitForExit(${arg}) that can hold the turn for ${formatSeconds(seconds)}`);
+    }
+    return null;
+}
+
+/**
+ * The wait a `timeout` command states, in seconds, or null.
+ *
+ * The name is shared by two unrelated tools, and both freeze the turn for the
+ * duration they name: Windows `timeout /t 300` is a three-hundred-second pause,
+ * and POSIX `timeout 300 cmd` holds the foreground for thirty seconds more than
+ * the guard allows even when `cmd` finishes instantly and up to ten minutes when
+ * it hangs. Reading only the promise that the command stops ("it is bounded")
+ * accepted both.
+ *
+ * @param {string[]} args
+ * @returns {number | null}
+ */
+function timeoutSeconds(args) {
+    for (let i = 0; i < args.length; i += 1) {
+        const joined = /^[/-]t[:=](\d+(?:\.\d+)?)$/iu.exec(args[i]);
+        if (joined !== null) return Number(joined[1]);
+        if (/^[/-]t$/iu.test(args[i])) {
+            return /^\d+(?:\.\d+)?$/u.test(args[i + 1] ?? '') ? Number(args[i + 1]) : null;
+        }
+    }
+    // POSIX `timeout [-k N] DURATION command`; the duration is the first word
+    // that is not an option. `timeout --help` states none and falls out here.
+    const duration = args.find(arg => !arg.startsWith('-') && arg !== '');
+    return duration === undefined ? null : toSeconds(duration);
+}
 
 /** Script names that start a long-running dev server. */
 const DEV_SCRIPTS = new Set(['start', 'dev', 'serve', 'watch']);
@@ -357,6 +444,164 @@ function loopReason(text, minSeconds) {
         return verdict(KINDS.LOOP, iterations > 1
             ? `a loop holding ${formatSeconds(total)} in the foreground (${iterations} x ${formatSeconds(perPass)})`
             : `a ${formatSeconds(total)} foreground sleep in a loop`);
+    }
+    return null;
+}
+
+/** Loop heads the PowerShell loop pass may scan before the rest is skipped. */
+const PS_LOOP_BUDGET = 64;
+
+/** How far past a loop head its `(` and `{` may sit, in characters. */
+const PS_HEADER_CHARS = 512;
+
+/** `1..N | ForEach-Object {` and its `%` alias. */
+const PS_PIPE_LOOP = /(\d+)\s*\.\.\s*(\d+)\s*\|\s*(?:ForEach-Object|%)/giu;
+
+/** `do {` — the condition of a `do { … } while (…)` follows the body. */
+const PS_DO_LOOP = /\bdo\s*\{/giu;
+
+/** A script block that runs detached, so a loop inside it does not hold the turn. */
+const PS_BACKGROUND = /\bStart-(?:Job|ThreadJob)\b/giu;
+
+/** The body of a brace block, bounded, with the index of its closing brace. */
+function braceBody(text, open, limit) {
+    let depth = 0;
+    const end = Math.min(text.length, open + limit);
+    for (let i = open; i < end; i += 1) {
+        const char = text[i];
+        if (char === '{') depth += 1;
+        else if (char === '}') {
+            depth -= 1;
+            if (depth === 0) return { body: text.slice(open + 1, i), end: i };
+        }
+    }
+    return { body: text.slice(open + 1, end), end };
+}
+
+/**
+ * The iteration count a PowerShell loop head states, or 1 when it cannot be read.
+ *
+ * Only literals are read, the same rule the POSIX loop pass follows: a count held
+ * in a variable is not evaluated, and one pass is assumed. `for` states its
+ * bound as `-lt N` / `-le N`; `foreach` and a range pipeline state it as `1..N`.
+ */
+function psIterations(kind, header) {
+    if (kind === 'foreach') {
+        const range = /(\d+)\s*\.\.\s*(\d+)/u.exec(header);
+        return range === null ? 1 : Math.max(Number(range[1]), Number(range[2]));
+    }
+    if (kind === 'for') {
+        const bound = /-l(?:t|e)\s+(\d+)/iu.exec(header);
+        if (bound !== null) return Number(bound[1]);
+        const range = /(\d+)\s*\.\.\s*(\d+)/u.exec(header);
+        if (range !== null) return Math.max(Number(range[1]), Number(range[2]));
+        return 1;
+    }
+    return 1;
+}
+
+/** Whether a loop head is a literal that never changes. */
+function psUnbounded(kind, header) {
+    const compact = header.replace(/\s+/gu, '');
+    if (kind === 'while') return /^(?:\$true|true|1)$/iu.test(compact);
+    // `for (;;)` has no condition and no counter: an exit has to come from inside.
+    if (kind === 'for') return compact === ';;';
+    return false;
+}
+
+/** The literal `Start-Sleep` delays one passage asks for, or null when it has none. */
+function startSleepTotal(text) {
+    let total = null;
+    for (const match of text.matchAll(START_SLEEP)) {
+        const args = (match[1] ?? '').split(/\s+/u).filter(word => word !== '');
+        const seconds = sleepSeconds(args);
+        if (seconds === null) continue;
+        total = (total ?? 0) + seconds;
+    }
+    return total;
+}
+
+/**
+ * The reason a PowerShell loop holds the turn for at least `minSeconds`, if any.
+ *
+ * The POSIX pass only reads `for … do … done`, so the brace form agents actually
+ * write — `for ($i=0; $i -lt 40; $i++) { Start-Sleep -Seconds 8; … }` — was
+ * invisible: one pass is eight seconds, under the threshold, and the loop was
+ * allowed to run for 327 seconds. The sleeps are summed over the body and
+ * multiplied by the iteration count, then compared, exactly like the POSIX pass.
+ *
+ * Shapes read: `for (…) { }`, `while (…) { }`, `foreach (…) { }`,
+ * `do { } while (…)`, and `1..N | ForEach-Object { }` (or its `%` alias).
+ *
+ * A loop inside `Start-Job { … }` runs detached, so it does not hold the turn
+ * and is skipped — otherwise the ordinary "start a poller and end the turn"
+ * shape would be refused.
+ *
+ * Scanning is bounded: at most {@link PS_LOOP_BUDGET} heads, each header and
+ * body cut at a fixed width, and every body read by a single forward pass.
+ *
+ * @param {string} text - quote-stripped, comment-free command text.
+ * @param {number} minSeconds - shortest foreground hold worth refusing.
+ * @returns {{ kind: string, reason: string } | null}
+ */
+function powerShellLoopReason(text, minSeconds) {
+    if (!text.includes('{') || !text.includes('}')) return null;
+    // Ranges of `Start-Job { … }` bodies; a head inside one is background work.
+    const detached = [];
+    for (const match of text.matchAll(PS_BACKGROUND)) {
+        const brace = text.indexOf('{', match.index + match[0].length);
+        if (brace < 0 || brace - match.index > PS_HEADER_CHARS) continue;
+        detached.push([brace, braceBody(text, brace, LOOP_BODY_CHARS).end]);
+    }
+    const isDetached = (index) => detached.some(([start, end]) => index >= start && index <= end);
+
+    const judge = (kind, header, body, trailing, index, passes) => {
+        if (isDetached(index)) return null;
+        if (psUnbounded(kind, header) || (trailing !== undefined && psUnbounded('while', trailing))) {
+            return verdict(KINDS.LOOP, 'a PowerShell loop with no exit path that never returns');
+        }
+        const perPass = startSleepTotal(body);
+        if (perPass === null) return null;
+        const iterations = passes ?? psIterations(kind, header);
+        const total = perPass * iterations;
+        if (total < minSeconds) return null;
+        return verdict(KINDS.LOOP, iterations > 1
+            ? `a PowerShell loop holding ${formatSeconds(total)} in the foreground (${iterations} x ${formatSeconds(perPass)})`
+            : `a ${formatSeconds(total)} foreground Start-Sleep in a PowerShell loop`);
+    };
+
+    let budget = PS_LOOP_BUDGET;
+    for (const match of text.matchAll(/\b(for|while|foreach)\s*\(/giu)) {
+        if (budget <= 0) break;
+        budget -= 1;
+        const kind = match[1].toLowerCase();
+        const open = match.index + match[0].length - 1;
+        const close = text.indexOf(')', open + 1);
+        if (close < 0 || close - open > PS_HEADER_CHARS) continue;
+        const brace = text.indexOf('{', close + 1);
+        if (brace < 0 || brace - close > PS_HEADER_CHARS) continue;
+        const found = judge(kind, text.slice(open + 1, close), braceBody(text, brace, LOOP_BODY_CHARS).body, undefined, match.index);
+        if (found !== null) return found;
+    }
+    for (const match of text.matchAll(PS_PIPE_LOOP)) {
+        if (budget <= 0) break;
+        budget -= 1;
+        const brace = text.indexOf('{', match.index + match[0].length);
+        if (brace < 0 || brace - match.index > PS_HEADER_CHARS) continue;
+        const found = judge('foreach', `${match[1]}..${match[2]}`, braceBody(text, brace, LOOP_BODY_CHARS).body, undefined, match.index);
+        if (found !== null) return found;
+    }
+    for (const match of text.matchAll(PS_DO_LOOP)) {
+        if (budget <= 0) break;
+        budget -= 1;
+        const open = match.index + match[0].length - 1;
+        const { body, end } = braceBody(text, open, LOOP_BODY_CHARS);
+        const after = /^\s*while\s*\(([^)]{0,512})\)/iu.exec(text.slice(end + 1));
+        // The condition of a `do … while (…)` is where its count is written, so
+        // it is read the same way a `for` bound is.
+        const condition = after === null ? '' : after[1];
+        const found = judge('do', condition, body, after === null ? undefined : condition, match.index, psIterations('for', condition));
+        if (found !== null) return found;
     }
     return null;
 }
